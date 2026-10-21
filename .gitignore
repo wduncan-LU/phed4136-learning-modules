@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+# course trial data stays out of history
+*.c3d
+*.zip
