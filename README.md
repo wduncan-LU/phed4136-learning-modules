@@ -2,6 +2,8 @@
 
 A discussion prototype that organises the eight PHED 4136 gait-analysis assignments as separate learning modules with ZIP handoffs between them. It is independent of the course's own app and has not been validated against the course scripts.
 
+Live demo: <https://biomech-assignments-testing.streamlit.app/> (deployed from `main` on Streamlit Community Cloud; every push to `main` redeploys it). Please don't upload real participant data to the hosted app.
+
 ## Run it
 
 From this directory:
@@ -11,7 +13,7 @@ python3 -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Last verified on October 14, 2026 with Python 3.14, Streamlit 1.65.0, numpy 2.5, pandas 3.0, plotly 7.1, scipy 1.18, and ezc3d 1.7.
+Last verified locally on October 21, 2026 with Python 3.14, Streamlit 1.66.0, numpy 2.5, pandas 3.0, plotly 7.1, scipy 1.18, and ezc3d 1.7 (smoke test 93/93). The hosted app runs on Streamlit Community Cloud's default Python.
 
 ## What each assignment does today
 
@@ -69,7 +71,7 @@ The test uses Streamlit's `AppTest`, including real file uploads. It covers:
 - the course C3D carried by downloaded ZIP files from Assignment 1 through 5, checking lineage, raw-force preservation, contact detection, and finite COP values;
 - rejection of a tampered file (checksum mismatch), misaligned files, and bad CSV/C3D content.
 
-93/93 checks passed on October 14. It does not validate biomechanical results.
+93/93 checks passed on October 21. It does not validate biomechanical results.
 
 ## Known limitations
 
