@@ -558,10 +558,9 @@ def handoff_intake(module_id: str) -> dict | None:
 st.markdown("""
 <style>
 html, body, [class*="css"] { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
-h1 { font-family: Georgia, serif !important; font-weight: 500 !important; letter-spacing: -.02em; color: #1f313b; }
-.eyebrow { color:#116b68; font-size:.76rem; font-weight:700; letter-spacing:.13em; margin: .35rem 0 .4rem; }
-.dek { color:#52616a; font-size:1.02rem; margin:0 0 1.4rem; max-width:920px; }
-section[data-testid="stSidebar"] { background:#f1f3f2; }
+h1 { font-family: Georgia, serif !important; font-weight: 500 !important; letter-spacing: -.02em; }
+.eyebrow { color:#1b8a84; font-size:.76rem; font-weight:700; letter-spacing:.13em; margin: .35rem 0 .4rem; }
+.dek { color:inherit; opacity:.75; font-size:1.02rem; margin:0 0 1.4rem; max-width:920px; }
 </style>
 """, unsafe_allow_html=True)
 
