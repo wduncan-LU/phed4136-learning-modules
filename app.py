@@ -273,6 +273,20 @@ def detect_contacts(times: np.ndarray, fz: np.ndarray, on_threshold: float, off_
     return contacts
 
 
+def edge_contacts(times: np.ndarray, fz: np.ndarray, on_threshold: float, off_threshold: float) -> list[tuple[str, float, float]]:
+    """Contacts that detect_contacts skips because a trial edge cuts them off: ("start" | "end", from_s, to_s)."""
+    cut = []
+    below = np.flatnonzero(fz < off_threshold)
+    if fz[0] >= off_threshold:  # already loaded when the recording starts
+        end = int(below[0]) if below.size else len(fz) - 1
+        cut.append(("start", float(times[0]), float(times[end])))
+    if fz[-1] >= off_threshold and below.size:  # still loaded when the recording stops
+        rises = np.flatnonzero(fz[below[-1]:] >= on_threshold)
+        if rises.size:
+            cut.append(("end", float(times[below[-1] + rises[0]]), float(times[-1])))
+    return cut
+
+
 def rough_contacts(times: np.ndarray, fz_raw: np.ndarray) -> list[tuple[float, float]]:
     """Locate likely contacts in unscaled data, only to suggest default windows."""
     z = fz_raw - np.median(fz_raw)
@@ -456,7 +470,7 @@ def handoff_intake(module_id: str) -> dict | None:
             analog_file = st.file_uploader("Drop analog signal file here", type=["csv"], key=f"{module_id}_analog")
         with c3:
             force_file = st.file_uploader("Drop forces file here", type=["csv"], key=f"{module_id}_force")
-        manifest_file = st.file_uploader("Drop bundle_manifest.json here (optional · confirms the three files came from the same bundle)", type=["json"], key=f"{module_id}_manifest")
+        manifest_file = st.file_uploader("Drop bundle_manifest.json here (confirms the three files came from the same bundle)", type=["json"], key=f"{module_id}_manifest")
         c3d_raw = c3d_file.getvalue() if c3d_file else b""
         analog_raw = analog_file.getvalue() if analog_file else b""
         force_raw = force_file.getvalue() if force_file else b""
@@ -500,7 +514,9 @@ def handoff_intake(module_id: str) -> dict | None:
             checks.append(("Time alignment", f"ready — shared time range {shared_start:.2f}–{shared_end:.2f} s"))
 
     manifest = None
-    if manifest_raw:
+    if not manifest_raw:
+        checks.append(("Bundle manifest", "missing"))
+    else:
         manifest, problem = check_manifest(manifest_raw, {"trial_source.c3d": c3d_raw, "analog_signal.csv": analog_raw, "force_signals.csv": force_raw}, module_id)
         if manifest:
             checks.append(("Bundle manifest", f"ready — files match the Assignment {manifest['module']} bundle checksums"))
@@ -514,10 +530,7 @@ def handoff_intake(module_id: str) -> dict | None:
             st.error(f"{label}: {result.removeprefix('needs attention — ')}")
         else:
             st.success(f"{label}: {result.removeprefix('ready — ')}")
-    if not manifest_raw:
-        st.caption("No manifest added: the app can check that the files overlap in time, but cannot confirm they came from the same bundle or carry forward earlier processing settings.")
-
-    required_checks = {"C3D file", "Analog signal file", "Forces file", "Time alignment"}
+    required_checks = {"C3D file", "Analog signal file", "Forces file", "Time alignment", "Bundle manifest"}
     passed = {label for label, result in checks if result.startswith("ready")}
     all_ready = required_checks.issubset(passed) and not any(result.startswith("needs attention") for _, result in checks)
     fingerprint = hashlib.sha256(c3d_raw + analog_raw + force_raw + manifest_raw).hexdigest() if all_ready else None
@@ -757,9 +770,16 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
         overview = chart(df, [f"F{p}Z"], f"{plate} vertical force · {len(contacts)} contacts detected")
         for i, (a, b) in enumerate(contacts):
             overview.add_vrect(x0=a, x1=b, fillcolor="#116b68", opacity=0.12, line_width=0, annotation_text=str(i + 1))
+        cut = edge_contacts(times, fz, hs, to)
+        for where, a, b in cut:
+            overview.add_vrect(x0=a, x1=b, fillcolor="#8a8f98", opacity=0.18, line_width=0, annotation_text="cut off")
         overview.add_hline(y=hs, line_dash="dash", line_color="#d36b39", annotation_text=f"FS {hs:g} N")
         overview.add_hline(y=to, line_dash="dot", line_color="#3f5d8a", annotation_text=f"TO {to:g} N", annotation_position="bottom right")
         st.plotly_chart(overview, width="stretch")
+        if cut:
+            where = " and ".join(f"the {w} ({a:.2f}–{b:.2f} s)" for w, a, b in cut)
+            st.info(f"Not listed: {len(cut)} contact{'s' if len(cut) > 1 else ''} cut off by the edge of the recording at {where}, shaded grey. "
+                    "A contact with no foot strike or no toe off can't give a full COP path, so it can't be analysed.")
         st.caption("The handout asks for several foot strikes of each foot (the posted course code handles five). Repeat this on the other plate if each foot lands on a different plate.")
         labels = [f"Contact {i + 1} · {a:.2f}–{b:.2f} s" for i, (a, b) in enumerate(contacts)]
         chosen_labels = st.multiselect("Contacts to analyse", labels, default=labels[:min(5, len(labels))], key=f"a4_contacts_{plate}")

@@ -146,7 +146,7 @@ at = intake("02", {"c3d": files["c3d"], "analog": shifted, "force": files["force
 check("misaligned analog file blocked", "02_continue_analysis" not in {b.key for b in at.button} and any("same trial duration" in p for p in problems(at)), "; ".join(problems(at)))
 
 at = intake("02", {"c3d": files["c3d"], "analog": files["analog"], "force": files["force"]})
-check("three files without manifest still allowed", "02_continue_analysis" in {b.key for b in at.button}, "; ".join(problems(at)))
+check("three files without manifest blocked", "02_continue_analysis" not in {b.key for b in at.button}, "; ".join(problems(at)))
 
 for name, analog in (("missing value", b"time_s,SYNC\n0,1\n0.001,\n0.002,3\n"), ("non-numeric value", b"time_s,SYNC\n0,1\n0.001,abc\n"),
                      ("missing time_s", b"t,SYNC\n0,1\n1,2\n"), ("force data in analog zone", b"time_s,F1Z\n0,1\n1,2\n")):
