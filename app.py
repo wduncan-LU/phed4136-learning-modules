@@ -33,11 +33,13 @@ MODULES = [
 FORCE_CHANNELS = [f"F{plate}{axis}" for plate in (1, 2) for axis in "XYZ"]
 MOMENT_CHANNELS = [f"M{plate}{axis}" for plate in (1, 2) for axis in "XYZ"]
 PLATE_CHANNELS = FORCE_CHANNELS + MOMENT_CHANNELS
-# Defaults taken from the course script COP_final2.py / process_cop(), written for p6_trial8.c3d.
-# Baseline windows are file-specific; moment scaling is commented out in the course script and still unconfirmed.
+# Defaults from the course script COP_final2.py / process_cop() and the instructor's answers of 2026-11-03:
+# forces and moments both x -1000 (moments come out in N·m, COP in m); 4th-order zero-lag Butterworth
+# (2nd order run forwards and backwards); 100 N foot strike / 60 N toe off; five foot strikes per foot.
+# The fixed baseline windows are file-specific and land mid-stance on p6_trial8.c3d, so they are only a reference.
 COURSE = {
     "force_scale": -1000.0,
-    "moment_scale": 1.0,
+    "moment_scale": -1000.0,
     "baseline_s": {"FP1": (6.6, 6.9), "FP2": (14.0, 14.25)},
     "cutoff_hz": 20,
     "filter_order": 2,
@@ -47,6 +49,7 @@ COURSE = {
 CSV_FLOAT = "%.8g"
 BUNDLE_FORMAT = "phed4136-learning-bundle"
 SCHEMA_VERSION = 2
+PREDICTIONS = ["Forward, from heel toward toe", "Backward, from toe toward heel", "Hardly at all"]
 PALETTE = ["#116b68", "#d36b39", "#3f5d8a", "#8c4c63", "#71883f", "#72598e"]
 
 
@@ -61,37 +64,43 @@ def sample_rate(frame: pd.DataFrame) -> float:
 
 # ---------------------------------------------------------------- synthetic demo trial
 
+DEMO_CAL = np.diag([500.0, 500.0, 1000.0, 600000.0, 300000.0, 300000.0])  # N/V and N·mm/V, like the course plates
+DEMO_PLATE_CENTRES = ((0.0, 0.25), (0.0, -0.25))  # metres; plate 1 under the left foot
+
+
 @st.cache_data(show_spinner=False)
 def demo_c3d() -> bytes:
     """Deterministic synthetic trial shaped like the course files; not measured biomechanics data.
 
-    Forces are stored in raw analog units (newtons / -1000) so the course scale factor applies.
-    Moments are stored directly in N·m. The walker is off plate 1 during 6.48–7.53 s so the
-    course baseline windows (6.6–6.9 s and 14.0–14.25 s) are quiet.
+    Like the course files, the force-plate channels are raw volts and the C3D carries each plate's
+    calibration matrix and corners. Plate axes: x = lab +X, y = lab −Y, z = down. Plate 1 carries the
+    left foot and plate 2 the right; the walker moves along +X over ground, so each heel marker stays put
+    while its foot is on the plate. The walker is off plate 1 during 6.48–7.53 s so the course baseline
+    windows (6.6–6.9 s and 14.0–14.25 s) are quiet.
     """
     rng = np.random.default_rng(4136)
     fs, duration = 1200, 16.0
     t = np.arange(0, duration, 1 / fs)
+    to_plate = np.diag([1.0, -1.0, -1.0])  # lab -> plate axes (its own inverse)
     analogs, labels = [], []
-    for plate, offset in (("1", 0.18), ("2", 0.70)):
+    for k, (plate, offset) in enumerate((("1", 0.18), ("2", 0.70))):
         s = ((t - offset) % 1.05) / 0.62
         on = s <= 1
         pulse = np.where(on, np.sin(np.pi * np.clip(s, 0, 1)) ** 1.5, 0.0)
         if plate == "1":
             pulse[(t >= 6.48) & (t < 7.53)] = 0
         on = pulse > 0
-        fz = 720 * pulse
-        fx = -80 * np.sin(2 * np.pi * s) * on * pulse ** 0.3
-        fy = 25 * np.sin(np.pi * s) * on
-        cop_x = -0.12 + 0.27 * np.clip(s, 0, 1)
-        cop_y = 0.02 * np.sin(np.pi * np.clip(s, 0, 1))
-        bias = {"X": -0.05, "Y": 0.03, "Z": -0.4 if plate == "1" else -0.2}
-        for axis, values in (("X", fx), ("Y", fy), ("Z", fz)):
-            analogs.append(values / COURSE["force_scale"] + bias[axis] + rng.normal(0, 0.012, t.size))
-            labels.append(f"F{plate}{axis}")
-        for axis, values, b in (("X", fz * cop_y, 2.0), ("Y", -fz * cop_x, -1.5), ("Z", 3 * np.sin(2 * np.pi * s) * on, 0.5)):
-            analogs.append(values + b + rng.normal(0, 0.8, t.size))
-            labels.append(f"M{plate}{axis}")
+        grf = np.array([-80 * np.sin(2 * np.pi * s) * on * pulse ** 0.3, (25 if plate == "2" else -25) * np.sin(np.pi * s) * on, 720 * pulse])
+        cop_dx = -0.12 + 0.27 * np.clip(s, 0, 1)
+        cop_dy = 0.02 * np.sin(np.pi * np.clip(s, 0, 1)) * (1 if plate == "1" else -1)
+        moments = np.array([cop_dy * grf[2], -cop_dx * grf[2], 3 * np.sin(2 * np.pi * s) * on])  # N·m about the plate centre, lab axes
+        wrench = np.vstack([to_plate @ grf, to_plate @ moments * 1000])  # reaction in plate axes; moments in N·mm
+        volts = np.linalg.solve(DEMO_CAL, wrench)
+        bias = np.array([25.0, -15.0, 400.0 if plate == "1" else 200.0, 2000.0, -1500.0, 500.0]) / np.diag(DEMO_CAL)  # plate offsets, in volts
+        noise = np.array([12.0, 12.0, 12.0, 800.0, 800.0, 800.0]) / np.diag(DEMO_CAL)
+        for row, name in enumerate(plate_channels(f"FP{plate}")):
+            analogs.append(volts[row] + bias[row] + rng.normal(0, noise[row], t.size))
+            labels.append(name)
     order = [labels.index(c) for c in PLATE_CHANNELS]
     analogs = [analogs[i] for i in order] + [np.sin(2 * np.pi * t)]
     labels = PLATE_CHANNELS + ["SYNC"]
@@ -105,6 +114,17 @@ def demo_c3d() -> bytes:
         points[0, j] = 1200 * pt + x0
         points[1, j] = y0 + 15 * np.sin(phase / 2)
         points[2, j] = z0 + (20 if z0 > 500 else 60) * np.sin(phase)
+        if name.endswith("HEE"):  # planted during its plate's stance, swings forward between stances
+            offset = 0.18 if name[0] == "L" else 0.70
+            cycle = np.floor((pt - offset) / 1.05)
+            s = ((pt - offset) % 1.05) / 0.62
+            swing = np.clip((s - 1) * 0.62 / 0.43, 0, 1)
+            points[0, j] = 1200 * 1.05 * (cycle + swing) + x0
+            points[2, j] = z0 + 90 * np.sin(np.pi * swing)
+    corners = np.zeros((3, 4, 2))
+    for k, (cx, cy) in enumerate(DEMO_PLATE_CENTRES):
+        for i, (px, py) in enumerate(((0.9, 0.25), (-0.9, 0.25), (-0.9, -0.25), (0.9, -0.25))):  # plate quadrants +x+y, -x+y, -x-y, +x-y
+            corners[:, i, k] = [(cx + px) * 1000, (cy - py) * 1000, 0.0]
     c3d = ezc3d.c3d()
     c3d["parameters"]["POINT"]["UNITS"]["value"] = ["mm"]
     c3d["parameters"]["POINT"]["RATE"]["value"] = [point_rate]
@@ -113,6 +133,10 @@ def demo_c3d() -> bytes:
     c3d["parameters"]["ANALOG"]["RATE"]["value"] = [fs]
     c3d["parameters"]["ANALOG"]["LABELS"]["value"] = labels
     c3d["data"]["analogs"] = np.array(analogs).reshape(1, len(labels), -1)
+    c3d.add_parameter("FORCE_PLATFORM", "TYPE", [4, 4])
+    c3d.add_parameter("FORCE_PLATFORM", "CORNERS", corners)
+    c3d.add_parameter("FORCE_PLATFORM", "ORIGIN", np.zeros((3, 2)))
+    c3d.add_parameter("FORCE_PLATFORM", "CAL_MATRIX", np.repeat(DEMO_CAL[:, :, None], 2, axis=2))
     with tempfile.TemporaryDirectory() as temp_dir:
         path = Path(temp_dir) / "trial_demo.c3d"
         c3d.write(str(path))
@@ -154,6 +178,7 @@ def c3d_tables(raw: bytes) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     for index, label in enumerate(analog_labels[:analog_data.shape[1]]):
         analog_frame[label if label not in analog_frame else f"{label}_{index}"] = analog_data[0, index, :]
     analog_units = c3d["parameters"]["ANALOG"].get("UNITS", {}).get("value", [])
+    platforms = force_platforms(c3d, 1000.0 if point_units.strip().lower() == "mm" else 1.0)
     meta = {
         "point_rate_hz": point_rate,
         "point_units": point_units,
@@ -162,8 +187,39 @@ def c3d_tables(raw: bytes) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
         "analog_units": dict(zip(analog_labels, map(str, analog_units))) if len(analog_units) else {},
         "analog_rate_hz": analog_rate,
         "duration_s": float(marker_frame["time_s"][-1]) if points.shape[2] else 0.0,
+        "force_platforms": platforms,
     }
     return pd.DataFrame(marker_frame), pd.DataFrame(analog_frame), meta
+
+
+def force_platforms(c3d, length_per_m: float) -> list[dict]:
+    """Each plate's calibration and placement from the C3D FORCE_PLATFORM group, or [] if absent.
+
+    For type 4 plates the analog channels are volts; CAL_MATRIX turns them into the reaction force (N)
+    and moment (N·mm) in the plate's own axes. The corners (lab coordinates, listed by plate quadrant
+    +x+y, −x+y, −x−y, +x−y) give the plate axes and centre. The walking surface is taken to be lab
+    Z = 0, so a plate set below it (as under a treadmill belt) gets a height correction h.
+    """
+    group = c3d["parameters"].get("FORCE_PLATFORM", {})
+    try:
+        cal = np.asarray(group["CAL_MATRIX"]["value"], dtype=float)
+        corners = np.asarray(group["CORNERS"]["value"], dtype=float) / length_per_m
+    except (KeyError, TypeError, ValueError):
+        return []
+    if cal.ndim != 3 or cal.shape[:2] != (6, 6) or cal.shape[2] < 2 or corners.ndim != 3 or corners.shape[:2] != (3, 4) or corners.shape[2] < 2:
+        return []
+    plates = []
+    for k in range(2):
+        c = corners[:, :, k]
+        x, y = c[:, 0] - c[:, 1], c[:, 1] - c[:, 2]
+        if np.linalg.norm(x) == 0 or np.linalg.norm(y) == 0:
+            return []
+        x, y = x / np.linalg.norm(x), y / np.linalg.norm(y)
+        centre = c.mean(axis=1)
+        # shortcut: ORIGIN (sensor offset) is ignored; it is zero in the course files. Use it if a file sets it.
+        plates.append({"cal": cal[:, :, k].tolist(), "axes": np.column_stack([x, y, np.cross(x, y)]).tolist(),
+                       "centre_m": centre.round(5).tolist(), "h_m": round(float(max(0.0, -centre[2])), 5)})
+    return plates
 
 
 def split_analogs(analogs: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -235,9 +291,33 @@ def check_manifest(raw: bytes, files: dict[str, bytes], module_id: str) -> tuple
 
 # ---------------------------------------------------------------- processing
 
-def process_forces(forces: pd.DataFrame, settings: dict) -> pd.DataFrame:
-    """Scale, de-bias (per plate), then low-pass filter, in the order used by COP_final2.py."""
+def calibrate_plates(forces: pd.DataFrame, platforms: list[dict]) -> pd.DataFrame:
+    """Volts → ground reaction force on the body (N) and moment about the plate origin (N·m), both in lab axes."""
     out = forces.copy()
+    for plate, info in zip(("FP1", "FP2"), platforms):
+        channels = plate_channels(plate)
+        wrench = np.asarray(info["cal"]) @ forces[channels].to_numpy(dtype=float).T
+        axes = np.asarray(info["axes"])
+        out[channels[:3]] = (axes @ wrench[:3]).T
+        out[channels[3:]] = (axes @ wrench[3:]).T / 1000.0
+    return out
+
+
+def convert_forces(forces: pd.DataFrame, settings: dict, platforms: list[dict] | None) -> pd.DataFrame:
+    """Step one of processing: raw channels to N and N·m, by plate calibration or one factor per kind."""
+    if settings.get("conversion") == "calibration":
+        if not platforms:
+            raise ValueError("This C3D has no force-plate calibration, so use the single scale factors.")
+        return calibrate_plates(forces, platforms)
+    out = forces.copy()
+    for channel in PLATE_CHANNELS:
+        out[channel] = forces[channel].to_numpy(dtype=float) * (settings["force_scale"] if channel.startswith("F") else settings["moment_scale"])
+    return out
+
+
+def process_forces(forces: pd.DataFrame, settings: dict, platforms: list[dict] | None = None) -> pd.DataFrame:
+    """Convert, de-bias (per plate), then low-pass filter, in the order used by COP_final2.py."""
+    out = convert_forces(forces, settings, platforms)
     times = out.time_s.to_numpy(dtype=float)
     sos = None
     if settings["filter"]:
@@ -246,7 +326,7 @@ def process_forces(forces: pd.DataFrame, settings: dict) -> pd.DataFrame:
         start, end = settings["baseline_s"][plate]
         mask = (times >= start) & (times <= end)
         for channel in plate_channels(plate):
-            values = out[channel].to_numpy(dtype=float) * (settings["force_scale"] if channel.startswith("F") else settings["moment_scale"])
+            values = out[channel].to_numpy(dtype=float)
             if settings["debias"]:
                 values = values - values[mask].mean()
             if sos is not None:
@@ -287,28 +367,97 @@ def edge_contacts(times: np.ndarray, fz: np.ndarray, on_threshold: float, off_th
     return cut
 
 
-def rough_contacts(times: np.ndarray, fz_raw: np.ndarray) -> list[tuple[float, float]]:
-    """Locate likely contacts in unscaled data, only to suggest default windows."""
-    z = fz_raw - np.median(fz_raw)
-    if abs(z.min()) > abs(z.max()):
-        z = -z
-    peak = z.max()
+def rough_contacts(times: np.ndarray, fz: np.ndarray, baseline: tuple[float, float]) -> list[tuple[float, float]]:
+    """Locate likely contacts in converted (upward-positive) Fz, only to suggest default windows."""
+    mask = (times >= baseline[0]) & (times <= baseline[1])
+    z = fz - (fz[mask].mean() if mask.any() else np.percentile(fz, 5))
+    peak = np.percentile(z, 99)
     if peak <= 0:
         return []
     return detect_contacts(times, z, 0.3 * peak, 0.2 * peak, 0.15)
 
 
-def compute_cop(frame: pd.DataFrame, plate: str, start: float, end: float, min_fz: float) -> pd.DataFrame:
+def marker_xyz(markers: pd.DataFrame, name: str) -> np.ndarray | None:
+    cols = [f"{name}_{axis}" for axis in "XYZ"]
+    return markers[cols].to_numpy(dtype=float) if all(c in markers.columns for c in cols) else None
+
+
+def course_axes(markers: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, str]:
+    """Horizontal unit vectors (forward, right) in lab X-Y, from the pelvis markers.
+
+    Forward is SACR → mid-ASIS and right is LASI → RASI, averaged over the trial. Falls back to the
+    course files' lab frame (walking toward −Y, left foot at +X) when pelvis markers are missing.
+    """
+    sacr, lasi, rasi = (marker_xyz(markers, n) for n in ("SACR", "LASI", "RASI"))
+    if sacr is None or lasi is None or rasi is None:
+        return np.array([0.0, -1.0]), np.array([-1.0, 0.0]), "assumed (no pelvis markers)"
+    fwd = np.nanmean((lasi + rasi) / 2 - sacr, axis=0)[:2]
+    right = np.nanmean(rasi - lasi, axis=0)[:2]
+    fwd /= np.linalg.norm(fwd)
+    right -= fwd * (right @ fwd)
+    right /= np.linalg.norm(right)
+    return fwd, right, "from the pelvis markers"
+
+
+def lab_axis_name(vec: np.ndarray) -> str:
+    i = int(np.argmax(np.abs(vec)))
+    return ("+" if vec[i] > 0 else "−") + "XY"[i]
+
+
+def heel_marker(markers: pd.DataFrame, side: str) -> str | None:
+    for name in (f"{side}CAL", f"{side}HEE", f"{side}HEEL", f"{side}_HEEL"):
+        if marker_xyz(markers, name) is not None:
+            return name
+    return None
+
+
+def plate_foot(markers: pd.DataFrame, contacts: list[tuple[float, float]]) -> str | None:
+    """Which foot stands on a plate: at mid-stance the stance heel is the lower one."""
+    left, right = heel_marker(markers, "L"), heel_marker(markers, "R")
+    if not left or not right or not contacts:
+        return None
+    t = markers.time_s.to_numpy(dtype=float)
+    mids = [(a + b) / 2 for a, b in contacts]
+    lz = np.interp(mids, t, marker_xyz(markers, left)[:, 2])
+    rz = np.interp(mids, t, marker_xyz(markers, right)[:, 2])
+    votes = float(np.mean(lz < rz))
+    return "left" if votes > 0.7 else "right" if votes < 0.3 else None
+
+
+def compute_cop(frame: pd.DataFrame, plate: str, start: float, end: float, min_fz: float,
+                markers: pd.DataFrame | None = None, axes: tuple[np.ndarray, np.ndarray] | None = None, heel: str | None = None,
+                geometry: dict | None = None) -> pd.DataFrame:
+    """COP on the walking surface in lab X-Y (m), then in course axes: COPx forward and COPy to the right.
+
+    With the plate geometry from the C3D: COP = plate centre + ((−My + h·Fx)/Fz, (Mx + h·Fy)/Fz), where h is
+    how far the plate origin sits below the walking surface. Without it, the course formula about the plate origin.
+    With a heel marker, also the path relative to the foot: the heel's displacement since foot strike
+    is subtracted, which removes treadmill belt motion.
+    """
     p = plate[-1]
     window = frame[(frame.time_s >= start) & (frame.time_s <= end)]
     fz = window[f"F{p}Z"].to_numpy()
     loaded = fz > min_fz
-    return pd.DataFrame({
-        "time_s": window.time_s.to_numpy(),
-        "time_from_fs_s": window.time_s.to_numpy() - start,
-        "COPx": np.where(loaded, -window[f"M{p}Y"].to_numpy() / np.where(loaded, fz, 1), np.nan),
-        "COPy": np.where(loaded, window[f"M{p}X"].to_numpy() / np.where(loaded, fz, 1), np.nan),
-    })
+    cx, cy, _ = geometry["centre_m"] if geometry else (0.0, 0.0, 0.0)
+    h = geometry["h_m"] if geometry else 0.0
+    safe = np.where(loaded, fz, 1)
+    lab_x = np.where(loaded, cx + (-window[f"M{p}Y"].to_numpy() + h * window[f"F{p}X"].to_numpy()) / safe, np.nan)
+    lab_y = np.where(loaded, cy + (window[f"M{p}X"].to_numpy() + h * window[f"F{p}Y"].to_numpy()) / safe, np.nan)
+    times = window.time_s.to_numpy()
+    out = pd.DataFrame({"time_s": times, "time_from_fs_s": times - start, "COPx_lab_m": lab_x, "COPy_lab_m": lab_y})
+    if axes is not None:
+        fwd, right = axes
+        lab = np.column_stack([lab_x, lab_y])
+        out["COPx_m"], out["COPy_m"] = lab @ fwd, lab @ right
+        if markers is not None and heel:
+            mt = markers.time_s.to_numpy(dtype=float)
+            xyz = marker_xyz(markers, heel) / 1000.0
+            hx, hy = np.interp(times, mt, xyz[:, 0]), np.interp(times, mt, xyz[:, 1])
+            moved = np.column_stack([hx - hx[0], hy - hy[0]]) if len(times) else np.empty((0, 2))
+            rel = lab - moved
+            rel = rel - rel[np.argmax(np.isfinite(rel[:, 0]))]  # start the path at the first loaded sample
+            out["COPx_foot_m"], out["COPy_foot_m"] = rel @ fwd, rel @ right
+    return out
 
 
 # ---------------------------------------------------------------- bundles
@@ -353,15 +502,21 @@ def make_bundle(module_id: str, *, c3d: bytes, analog: pd.DataFrame, forces: pd.
 def demo_bundle(module_id: str) -> bytes:
     """The bundle a student would carry into module_id when working from the synthetic trial."""
     raw = demo_c3d()
-    _, analogs, _ = c3d_tables(raw)
+    _, analogs, meta = c3d_tables(raw)
     forces, other = split_analogs(analogs)
     work = {"note": "Built-in synthetic example"}
     if int(module_id) <= 3:
         return make_bundle("01", c3d=raw, analog=other, forces=forces, work=work, lineage=[], note="", source_kind="synthetic_demo", force_units="raw analog units")
-    settings = default_processing(forces)
-    processed = process_forces(forces, settings)
+    settings = default_processing(forces, meta["force_platforms"])
+    processed = process_forces(forces, settings, meta["force_platforms"])
     return make_bundle("03", c3d=raw, analog=other, forces=processed, raw_forces=forces, work=work, lineage=["01", "02"], note="",
-                       source_kind="synthetic_demo", force_units="N (forces); moment units unconfirmed", processing=settings)
+                       source_kind="synthetic_demo", force_units=units_note(settings), processing=settings)
+
+
+def units_note(settings: dict) -> str:
+    if settings.get("conversion") == "calibration":
+        return "N (ground reaction force on the body) and N·m (moment about each plate's origin), lab axes, from the plate calibration"
+    return f"forces × {settings['force_scale']:g} and moments × {settings['moment_scale']:g} (single factors; shear forces and moments approximate)"
 
 
 def quiet_window(times: np.ndarray, values: np.ndarray, length_s: float = 0.3) -> tuple[float, float]:
@@ -378,16 +533,19 @@ def baseline_spread(times: np.ndarray, values: np.ndarray, window: tuple[float, 
     return float(values[mask].std()) if mask.sum() > 1 else float("nan")
 
 
-def default_processing(forces: pd.DataFrame) -> dict:
-    """Course scaling and filter; baseline defaults to each plate's quietest 0.3 s of scaled Fz.
+def default_processing(forces: pd.DataFrame, platforms: list[dict] | None = None) -> dict:
+    """Plate calibration when the C3D has it (else the course factors), course filter, and a baseline
+    at each plate's quietest 0.3 s of converted Fz.
 
     COP_final2.py's fixed windows (COURSE["baseline_s"]) fall mid-stance on p6_trial8.c3d,
     so they are offered as a reference rather than used as the default.
     """
+    settings = {"conversion": "calibration" if platforms else "single_factor", "force_scale": COURSE["force_scale"], "moment_scale": COURSE["moment_scale"],
+                "debias": True, "filter": True, "cutoff_hz": COURSE["cutoff_hz"], "filter_order": COURSE["filter_order"]}
+    converted = convert_forces(forces, settings, platforms)
     times = forces.time_s.to_numpy(dtype=float)
-    baselines = {plate: quiet_window(times, forces[f"F{plate[-1]}Z"].to_numpy(dtype=float) * COURSE["force_scale"]) for plate in ("FP1", "FP2")}
-    return {"force_scale": COURSE["force_scale"], "moment_scale": COURSE["moment_scale"], "debias": True, "baseline_s": baselines,
-            "filter": True, "cutoff_hz": COURSE["cutoff_hz"], "filter_order": COURSE["filter_order"]}
+    settings["baseline_s"] = {plate: quiet_window(times, converted[f"F{plate[-1]}Z"].to_numpy(dtype=float)) for plate in ("FP1", "FP2")}
+    return settings
 
 
 # ---------------------------------------------------------------- display helpers
@@ -408,7 +566,8 @@ def chart(df: pd.DataFrame, columns: list[str], title: str, start: float | None 
 def six_component_figure(before: pd.DataFrame | None, after: pd.DataFrame, plate: str, window: tuple[float, float], title: str, force_unit: str, moment_unit: str) -> go.Figure:
     channels = plate_channels(plate)
     visible = (after.time_s >= window[0]) & (after.time_s <= window[1])
-    fig = make_subplots(rows=3, cols=2, shared_xaxes=True, subplot_titles=channels, vertical_spacing=0.1, horizontal_spacing=0.12)
+    # traces fill column by column (forces left, moments right); subplot_titles are read row by row
+    fig = make_subplots(rows=3, cols=2, shared_xaxes=True, subplot_titles=[channels[r + 3 * c] for r in range(3) for c in range(2)], vertical_spacing=0.1, horizontal_spacing=0.12)
     for i, channel in enumerate(channels):
         row, col = i % 3 + 1, i // 3 + 1
         if before is not None:
@@ -571,7 +730,7 @@ with st.sidebar:
     chosen = st.radio("Choose an assignment", MODULES, format_func=lambda m: f"{m[0]}  ·  {m[1]}")
     st.divider()
     st.caption("Prototype scope")
-    st.markdown("**Walkthroughs:** 1–4 (4 provisional)  \n**Scaffolds with handoff:** 5–8")
+    st.markdown("**Walkthroughs:** 1–4  \n**Scaffolds with handoff:** 5–8")
     st.caption("Accepts the course C3D files. The built-in trial is synthetic.")
 
 intro(chosen)
@@ -661,13 +820,14 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
 
     elif mid == "03":
         st.markdown("### Select two contacts and prepare the six channels")
-        st.write("Choose exactly two foot-strike windows. Decide how to scale and de-bias the data and whether to filter it, then compare every force and moment component before and after.")
+        st.write("Choose exactly two foot-strike windows. Decide how to convert the raw channels to newtons, how to de-bias them, and whether to filter them, then compare every force and moment component before and after.")
         if duration < 1.2:
             st.error("This trial is too short to select two separate contact windows.")
             st.stop()
         if intake["processing"]:
             st.warning("The manifest says these forces were already processed in an earlier assignment. Start from the Assignment 1 or 2 bundle so processing is not applied twice.")
-        defaults = default_processing(df)
+        platforms = meta.get("force_platforms") or []
+        defaults = default_processing(df, platforms)
         times = df.time_s.to_numpy(dtype=float)
         contact_plan = st.radio("How will you compare the two contacts?", ["Two contacts on one plate", "One contact on each plate"], horizontal=True)
         if contact_plan == "Two contacts on one plate":
@@ -678,7 +838,8 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
                 plate_1 = st.selectbox("Foot strike 1 · force plate", ["FP1", "FP2"], key="a3_plate_1")
             with p2:
                 plate_2 = st.selectbox("Foot strike 2 · force plate", [p for p in ["FP1", "FP2"] if p != plate_1], key="a3_plate_2")
-        suggested = {plate: rough_contacts(times, df[f"F{plate[-1]}Z"].to_numpy()) for plate in {plate_1, plate_2}}
+        default_converted = convert_forces(df, defaults, platforms)
+        suggested = {plate: rough_contacts(times, default_converted[f"F{plate[-1]}Z"].to_numpy(dtype=float), defaults["baseline_s"][plate]) for plate in {plate_1, plate_2}}
         first = suggested[plate_1][0] if suggested[plate_1] else (duration * .12, duration * .12 + min(.4, duration / 5))
         later = [c for c in suggested[plate_2] if c[0] > first[1]]
         second = later[0] if later else (duration * .58, min(duration, duration * .58 + min(.4, duration / 5)))
@@ -689,31 +850,44 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
             contact_2 = st.slider("Foot strike 2 · time window (s)", 0.0, duration, pad(second), 0.01, key=f"a3_contact_2_{plate_2}")
             st.caption("Default windows are suggested from the vertical-force pattern. Adjust them to the contacts you want to study.")
         with c2:
-            scale_force = st.number_input("Force scale factor", value=defaults["force_scale"], step=100.0, format="%.6g", help="The course script multiplies force channels by −1000 to convert to newtons.")
-            scale_moment = st.number_input("Moment scale factor", value=defaults["moment_scale"], step=0.1, format="%.6g", help="The course script leaves moments unscaled (the scaling line is commented out). Moment units are not yet confirmed.")
+            conversion_options = {"calibration": "Use each plate's calibration from the C3D", "single_factor": "Use one scale factor for forces and one for moments"}
+            if not platforms:
+                conversion_options.pop("calibration")
+            conversion = st.radio("Convert the raw channels to newtons", list(conversion_options), format_func=conversion_options.get, key="a3_conversion")
+            if conversion == "single_factor":
+                scale_force = st.number_input("Force scale factor", value=defaults["force_scale"], step=100.0, format="%.6g", help="The course script multiplies force channels by −1000.")
+                scale_moment = st.number_input("Moment scale factor", value=defaults["moment_scale"], step=100.0, format="%.6g", help="The course multiplies moments by −1000 too, like the forces.")
+                if platforms:
+                    st.caption("A single factor treats every channel alike. Open “Why not one factor?” below to see what that does to these plates.")
+                else:
+                    st.caption("This C3D has no force-plate calibration, so single factors are the only option.")
+            else:
+                scale_force, scale_moment = defaults["force_scale"], defaults["moment_scale"]
+                st.caption("Each plate's six channels are multiplied by its 6×6 calibration matrix from the C3D, then turned from the plate's axes into lab axes. Forces come out in N, moments in N·m.")
+            converted = convert_forces(df, {"conversion": conversion, "force_scale": scale_force, "moment_scale": scale_moment}, platforms)
             debias = st.checkbox("Subtract the mean signal in a baseline interval for each plate", value=True)
             baselines = {}
             for plate in ("FP1", "FP2"):
                 baselines[plate] = st.slider(f"{plate} baseline interval (s)", 0.0, duration, tuple(defaults["baseline_s"][plate]), 0.01, disabled=not debias, key=f"a3_baseline_{plate}")
-                spread = baseline_spread(times, df[f"F{plate[-1]}Z"].to_numpy(dtype=float) * scale_force, baselines[plate])
+                spread = baseline_spread(times, converted[f"F{plate[-1]}Z"].to_numpy(dtype=float), baselines[plate])
                 if debias and spread > 50:
-                    st.warning(f"{plate}: Fz varies a lot in this window (SD {spread:.0f} N after scaling), so the plate is probably loaded here. A baseline should come from a period with no foot on the plate.")
+                    st.warning(f"{plate}: Fz varies a lot in this window (SD {spread:.0f} N after conversion), so the plate is probably loaded here. A baseline should come from a period with no foot on the plate.")
                 elif debias:
-                    st.caption(f"{plate} baseline · Fz SD {spread:.0f} N after scaling")
+                    st.caption(f"{plate} baseline · Fz SD {spread:.0f} N after conversion")
             filtered = st.radio("Filtering", ["Butterworth low-pass", "No filter"], horizontal=True) == "Butterworth low-pass"
             rate = sample_rate(df)
             max_cutoff = max(5, min(100, int(rate / 2) - 1))
             cutoff = st.slider("Low-pass cutoff (Hz)", 5, max_cutoff, min(defaults["cutoff_hz"], max_cutoff), 1, disabled=not filtered)
-        st.caption(f"Scaling and filter defaults follow the course script COP_final2.py: forces × −1000, then a {COURSE['filter_order']}nd-order zero-lag Butterworth at 20 Hz. Each baseline defaults to the quietest 0.3 s of that plate's vertical force. The course script uses fixed windows ({COURSE['baseline_s']['FP1'][0]}–{COURSE['baseline_s']['FP1'][1]} s for FP1, {COURSE['baseline_s']['FP2'][0]}–{COURSE['baseline_s']['FP2'][1]} s for FP2); try them and compare.")
+        st.caption(f"The filter default follows the course: a 4th-order zero-lag Butterworth (2nd order, run forwards and backwards) at 20 Hz; the course uses 20–25 Hz for force data. Each baseline defaults to the quietest 0.3 s of that plate's vertical force. The course script uses fixed windows ({COURSE['baseline_s']['FP1'][0]}–{COURSE['baseline_s']['FP1'][1]} s for FP1, {COURSE['baseline_s']['FP2'][0]}–{COURSE['baseline_s']['FP2'][1]} s for FP2); try them and compare.")
         if debias and any(((times >= a) & (times <= b)).sum() < 2 for a, b in baselines.values()):
             st.error("A baseline interval contains too few samples. Choose a longer interval.")
             st.stop()
-        settings = {"force_scale": scale_force, "moment_scale": scale_moment, "debias": debias, "baseline_s": {k: list(v) for k, v in baselines.items()},
+        settings = {"conversion": conversion, "force_scale": scale_force, "moment_scale": scale_moment, "debias": debias, "baseline_s": {k: list(v) for k, v in baselines.items()},
                     "filter": filtered, "cutoff_hz": cutoff, "filter_order": COURSE["filter_order"], "sample_rate_hz": round(rate, 6)}
-        processed = process_forces(df, settings)
+        processed = process_forces(df, settings, platforms)
         overview = chart(processed, list(dict.fromkeys([f"F{plate_1[-1]}Z", f"F{plate_2[-1]}Z"])), "Full-trial vertical force after your choices · N · locate two contacts")
         overview.add_vrect(x0=contact_1[0], x1=contact_1[1], fillcolor="#d36b39", opacity=0.15, line_width=0, annotation_text="Contact 1")
-        overview.add_vrect(x0=contact_2[0], x1=contact_2[1], fillcolor="#116b68", opacity=0.13, line_width=0, annotation_text="Contact 2")
+        overview.add_vrect(x0=contact_2[0], x1=contact_2[1], fillcolor="#116b68", opacity=0.13, line_width=0, annotation_text="Contact 2", annotation_position="bottom right")
         if debias:
             for plate, (a, b) in baselines.items():
                 overview.add_vrect(x0=a, x1=b, fillcolor="#89939a", opacity=0.18, line_width=0, annotation_text=f"{plate} baseline", annotation_position="bottom left")
@@ -723,30 +897,50 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
             st.warning("Choose two separate windows in time order so each one represents a different contact.")
         else:
             st.success("Two separate, ordered contact windows are selected.")
-        scaled_only = df.copy()
-        for channel in PLATE_CHANNELS:
-            scaled_only[channel] = df[channel] * (scale_force if channel.startswith("F") else scale_moment)
+        if platforms:
+            with st.expander("Why not one factor for every channel?"):
+                rows = []
+                for plate, info in zip(("FP1", "FP2"), platforms):
+                    gains = np.abs(np.diag(np.asarray(info["cal"])))
+                    rows.append({"Plate": plate, **{f"{c[0]}{c[2]}": f"{g:,.0f} N/V" if c[0] == "F" else f"{g / 1000:,.0f} N·m/V" for c, g in zip(plate_channels(plate), gains)}})
+                st.write("A force plate measures volts. Each channel has its own sensitivity, listed in the C3D's calibration matrix:")
+                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+                p = plate_1[-1]
+                same_steps = {k: v for k, v in settings.items() if k != "conversion"}
+                shortcut = process_forces(df, {**same_steps, "conversion": "single_factor", "force_scale": COURSE["force_scale"], "moment_scale": COURSE["moment_scale"]}, platforms)
+                calibrated = process_forces(df, {**same_steps, "conversion": "calibration"}, platforms)
+                compare = pd.DataFrame({"time_s": df.time_s, "Calibrated": calibrated[f"F{p}Y"], "Everything × −1000": shortcut[f"F{p}Y"]})
+                st.plotly_chart(chart(compare, ["Calibrated", "Everything × −1000"], f"{plate_1} F{p}Y (forward–backward in this lab) · contact 1 · N · your baseline and filter applied to both", *contact_1), width="stretch")
+                st.caption("Multiplying every channel by −1000 gets the vertical force about right, because its sensitivity is close to 1000 N/V. "
+                           "The shear forces and moments have different sensitivities, and the plate's axes don't line up with the lab's, so one factor misjudges their size and can flip their sign. "
+                           "Those errors carry into the centre of pressure (Assignment 4) and joint moments (Assignment 7).")
         contact_tabs = st.tabs([f"Foot strike 1 · {plate_1} · {contact_1[0]:.2f}–{contact_1[1]:.2f} s", f"Foot strike 2 · {plate_2} · {contact_2[0]:.2f}–{contact_2[1]:.2f} s"])
         for tab, window, plate, tab_name in zip(contact_tabs, (contact_1, contact_2), (plate_1, plate_2), ("Contact 1", "Contact 2")):
             with tab:
-                st.plotly_chart(six_component_figure(scaled_only, processed, plate, window, f"{plate} · {tab_name} · six components", "N", "moment (units unconfirmed)"), width="stretch")
-        st.caption("“Before” is the raw signal multiplied by your scale factors, so it can share an axis with “After”. The difference between the two lines shows your de-biasing and filtering.")
+                st.plotly_chart(six_component_figure(converted, processed, plate, window, f"{plate} · {tab_name} · six components", "N", "N·m"), width="stretch")
+        st.caption("“Before” is the raw signal after conversion only, so it can share an axis with “After”. The difference between the two lines shows your de-biasing and filtering.")
         with st.form("a3_decision"):
-            explanation = st.text_area("How did your choices change the signals? Why did you choose these settings?", placeholder="Explain scaling, de-biasing, and filtering: what each is, how you applied it, and why it matters.")
+            explanation = st.text_area("How did your choices change the signals? Why did you choose these settings?", placeholder="Explain conversion to newtons, de-biasing, and filtering: what each is, how you applied it, and why it matters.")
             submitted = st.form_submit_button("Save my Assignment 3 work", disabled=not windows_are_separate)
         if submitted:
             work = {"contact_plan": contact_plan, "contact_plates": [plate_1, plate_2], "contact_windows_s": [list(contact_1), list(contact_2)], "processing": settings, "student_explanation": explanation}
             save_bundle("03", make_bundle("03", forces=processed, raw_forces=df, work=work, note="Assignment 4 uses these processed force and moment signals to find contacts and calculate COP.",
-                                          force_units="N (forces); moment units unconfirmed", processing=settings, **bundle_args))
+                                          force_units=units_note(settings), processing=settings, **bundle_args))
             st.success("Both contact windows, all six processed channels, and your settings are saved in the next handoff ZIP.")
         offer_download("03")
 
     elif mid == "04":
         st.markdown("### Find contact events and calculate centre of pressure")
-        st.write("Contacts are found on the processed vertical force: foot strike when Fz rises to the first threshold, toe off when it falls below the second. Choose the contacts to analyse, check each boundary, then interpret the COP plots.")
+        st.write("Contacts are found on the processed vertical force: foot strike when Fz rises to the first threshold, toe off when it falls below the second. "
+                 "Choose five contacts, check each boundary, predict where the COP will travel, then look and explain. Do this for each plate (each foot).")
         if intake["processing"]:
             proc = intake["processing"]
-            st.caption(f"Forces processed in Assignment 3: force scale {proc['force_scale']:g} · moment scale {proc['moment_scale']:g} · de-bias {'on' if proc['debias'] else 'off'} · {'Butterworth ' + str(proc['cutoff_hz']) + ' Hz' if proc['filter'] else 'no filter'}.")
+            calibrated = proc.get("conversion") == "calibration"
+            conversion_text = "plate calibration" if calibrated else f"force × {proc['force_scale']:g}, moment × {proc['moment_scale']:g}"
+            st.caption(f"Forces processed in Assignment 3: {conversion_text} · de-bias {'on' if proc['debias'] else 'off'} · {'Butterworth ' + str(proc['cutoff_hz']) + ' Hz' if proc['filter'] else 'no filter'}.")
+            if not calibrated:
+                st.warning("Your Assignment 3 forces used single scale factors instead of the plate calibration. The contacts below are fine, "
+                           "but the COP will be the wrong size or direction. Redo Assignment 3 with the plate calibration to get COP in metres under the foot.")
         elif not intake["lineage_confirmed"]:
             st.info("Without the bundle manifest the app cannot confirm these forces were processed in Assignment 3.")
         col1, col2, col3 = st.columns(3)
@@ -766,7 +960,10 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
         if not contacts:
             st.warning(f"No complete contacts found on {plate}. Fz ranges from {fz.min():.3g} to {fz.max():.3g}. If that is far below {hs:g} N, these forces are probably unprocessed: complete Assignment 3 first, or check the scaling.")
             st.stop()
-        overview = chart(df, [f"F{p}Z"], f"{plate} vertical force · {len(contacts)} contacts detected")
+        foot = plate_foot(markers, contacts)
+        fwd, right, axes_source = course_axes(markers)
+        heel = heel_marker(markers, foot[0].upper()) if foot else None
+        overview = chart(df, [f"F{p}Z"], f"{plate} vertical force · {len(contacts)} contacts detected" + (f" · {foot} foot" if foot else ""))
         for i, (a, b) in enumerate(contacts):
             overview.add_vrect(x0=a, x1=b, fillcolor="#116b68", opacity=0.12, line_width=0, annotation_text=str(i + 1))
         cut = edge_contacts(times, fz, hs, to)
@@ -779,7 +976,11 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
             where = " and ".join(f"the {w} ({a:.2f}–{b:.2f} s)" for w, a, b in cut)
             st.info(f"Not listed: {len(cut)} contact{'s' if len(cut) > 1 else ''} cut off by the edge of the recording at {where}, shaded grey. "
                     "A contact with no foot strike or no toe off can't give a full COP path, so it can't be analysed.")
-        st.caption("The handout asks for several foot strikes of each foot (the posted course code handles five). Repeat this on the other plate if each foot lands on a different plate.")
+        if foot:
+            st.caption(f"{plate} carries the **{foot} foot**: at mid-stance the {heel} heel marker is the lower of the two heels. "
+                       "The course analyses five foot strikes of each foot, so save this plate, then switch plates and save again. One ZIP holds both.")
+        else:
+            st.caption("The app couldn't tell which foot is on this plate from the heel markers. Use the video or marker data to decide. The course analyses five foot strikes of each foot.")
         labels = [f"Contact {i + 1} · {a:.2f}–{b:.2f} s" for i, (a, b) in enumerate(contacts)]
         chosen_labels = st.multiselect("Contacts to analyse", labels, default=labels[:min(5, len(labels))], key=f"a4_contacts_{plate}")
         if not chosen_labels:
@@ -799,35 +1000,99 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
                 st.error(f"Contact {i + 1}: toe off must come after foot strike.")
                 st.stop()
             events[i] = (fs_t, to_t)
-        st.plotly_chart(six_component_figure(None, df, plate, events[focus], f"{plate} · contact {focus + 1} · six components between FS and TO", "N", "moment (units unconfirmed)"), width="stretch")
-        cops = {i: compute_cop(df, plate, *events[i], to) for i in chosen_idx}
+        st.plotly_chart(six_component_figure(None, df, plate, events[focus], f"{plate} · contact {focus + 1} · six components between FS and TO", "N", "N·m"), width="stretch")
+        platforms = meta.get("force_platforms") or []
+        geometry = platforms[int(p) - 1] if platforms and (intake["processing"] or {}).get("conversion") == "calibration" else None
+        cops = {i: compute_cop(df, plate, *events[i], to, markers, (fwd, right), heel, geometry) for i in chosen_idx}
+
+        st.markdown("### Predict, then look")
+        prediction = st.session_state.get("a4_predictions", {}).get(plate)
+        if prediction is None:
+            st.write("Next you'll see where the centre of pressure travels during each contact. Commit to a prediction first. There's no penalty for being wrong; the point is to notice what surprises you.")
+            with st.form(f"a4_predict_{plate}"):
+                guess = st.radio(f"Along the walking direction, during one stance on {plate}, the COP will move…", PREDICTIONS, index=None, key=f"a4_guess_{plate}")
+                because = st.text_input("Why do you expect that? (one line)", key=f"a4_because_{plate}")
+                locked = st.form_submit_button("Lock in my prediction and show the COP")
+            if locked:
+                if guess is None:
+                    st.warning("Choose one of the three predictions first.")
+                else:
+                    st.session_state.setdefault("a4_predictions", {})[plate] = {"prediction": guess, "reason": because}
+                    st.rerun()
+            st.stop()
+        st.caption(f"Your prediction for {plate}: **{prediction['prediction']}**" + (f" — “{prediction['reason']}”" if prediction["reason"] else ""))
+
+        frames = {"Position in the lab (as measured)": ("COPx_m", "COPy_m")}
+        if heel:
+            frames["Relative to the foot (belt motion removed)"] = ("COPx_foot_m", "COPy_foot_m")
+        frame_name = st.radio("Show the COP", list(frames), horizontal=True, key=f"a4_frame_{plate}")
+        xcol, ycol = frames[frame_name]
         c1, c2 = st.columns(2)
-        for column, axis in ((c1, "COPx"), (c2, "COPy")):
+        for column, col, label in ((c1, xcol, "COPx · forward (m)"), (c2, ycol, "COPy · to the right (m)")):
             fig = go.Figure()
             for n, (i, cop) in enumerate(cops.items()):
-                fig.add_trace(go.Scatter(x=cop.time_from_fs_s, y=cop[axis], mode="lines", name=f"Contact {i + 1}", line={"color": PALETTE[n % len(PALETTE)], "width": 2}))
-            fig.update_layout(title=f"{axis} vs time · units unconfirmed", xaxis_title="Time since foot strike (s)", height=330, margin={"l": 20, "r": 20, "t": 48, "b": 20}, plot_bgcolor="white", paper_bgcolor="white")
+                fig.add_trace(go.Scatter(x=cop.time_from_fs_s, y=cop[col], mode="lines", name=f"Contact {i + 1}", line={"color": PALETTE[n % len(PALETTE)], "width": 2}))
+            fig.update_layout(title=f"{label} vs time", xaxis_title="Time since foot strike (s)", yaxis_title=label, height=330, margin={"l": 20, "r": 20, "t": 48, "b": 20}, plot_bgcolor="white", paper_bgcolor="white")
             with column:
                 st.plotly_chart(fig, width="stretch")
         path = go.Figure()
         for n, (i, cop) in enumerate(cops.items()):
-            path.add_trace(go.Scatter(x=cop.COPx, y=cop.COPy, mode="lines", name=f"Contact {i + 1}", line={"color": PALETTE[n % len(PALETTE)], "width": 2}))
-        path.update_layout(title="COPx vs COPy · path · units unconfirmed", xaxis_title="COPx", yaxis_title="COPy", height=420, margin={"l": 20, "r": 20, "t": 48, "b": 20}, plot_bgcolor="white", paper_bgcolor="white", yaxis={"scaleanchor": "x", "scaleratio": 1})
+            path.add_trace(go.Scatter(x=cop[ycol], y=cop[xcol], mode="lines", name=f"Contact {i + 1}", line={"color": PALETTE[n % len(PALETTE)], "width": 2}))
+            first = cop[[ycol, xcol]].dropna().head(1)
+            if len(first):
+                path.add_trace(go.Scatter(x=first[ycol], y=first[xcol], mode="markers", marker={"color": PALETTE[n % len(PALETTE)], "size": 9, "symbol": "circle-open"}, showlegend=False, hoverinfo="skip"))
+        path.update_layout(title="COP path seen from above · open circle = foot strike · walking direction is up the page", xaxis_title="COPy · to the right (m)", yaxis_title="COPx · forward (m)",
+                           height=460, margin={"l": 20, "r": 20, "t": 48, "b": 20}, plot_bgcolor="white", paper_bgcolor="white", yaxis={"scaleanchor": "x", "scaleratio": 1})
         st.plotly_chart(path, width="stretch")
-        st.info(f"COPx = −My/Fz and COPy = Mx/Fz, as in the course script COP_final2.py. Samples with Fz below the toe-off threshold ({to:g} N) are left out. The COP units depend on the moment scaling, which has not been confirmed, and no plate-origin offset is applied.")
+
+        travel = lambda cop, col: float(cop[col].dropna().iloc[-1] - cop[col].dropna().iloc[0]) if cop[col].notna().sum() > 1 else float("nan")
+        plate_travel = float(np.nanmedian([travel(c, "COPx_m") for c in cops.values()]))
+        foot_travel = float(np.nanmedian([travel(c, "COPx_foot_m") for c in cops.values()])) if heel else float("nan")
+        actual = PREDICTIONS[0] if plate_travel > 0.05 else PREDICTIONS[1] if plate_travel < -0.05 else PREDICTIONS[2]
+        verdict = "matches" if prediction["prediction"] == actual else "doesn't match"
+        message = f"In the lab the COP moved **{plate_travel:+.2f} m** along the walking direction (median of your contacts), so your prediction {verdict} what the plate measured."
+        if heel and np.isfinite(foot_travel):
+            belt = plate_travel - foot_travel
+            if abs(belt) > 0.1:
+                message += (f" Relative to the foot it moved **{foot_travel:+.2f} m**. The difference, about {abs(belt):.2f} m, is the foot itself being carried "
+                            f"{'backward' if belt < 0 else 'forward'} while it was on the plate. On a treadmill the belt does that. Switch views and compare the two paths.")
+            else:
+                message += f" Relative to the foot it moved **{foot_travel:+.2f} m**: the foot stayed put on the plate, so the two views agree."
+        st.info(message)
+        with st.expander("How the COP is calculated and which way the axes point"):
+            st.markdown(
+                (f"- In lab axes the course formula is COP along X = −My/Fz and COP along Y = Mx/Fz (COP_final2.py), measured from the plate's origin. "
+                 f"These plates sit {geometry['h_m'] * 1000:.0f} mm below the walking surface, so the app adds the height correction h·Fx/Fz and h·Fy/Fz, then the plate centre "
+                 f"({geometry['centre_m'][0]:.3f}, {geometry['centre_m'][1]:.3f}) m, to place the COP on the surface in lab coordinates.\n" if geometry else
+                 "- In lab axes the course formula is COP along X = −My/Fz and COP along Y = Mx/Fz (COP_final2.py), measured from the plate's origin. Without the plate calibration the app can't place it under the foot.\n") +
+                f"- Samples with Fz below the toe-off threshold ({to:g} N) are left out, because dividing by a near-zero force gives meaningless positions.\n"
+                f"- The course reports COP with **+X forward** and **+Y lateral to the right**. In this lab, forward is the lab's **{lab_axis_name(fwd)}** axis and right is **{lab_axis_name(right)}** ({axes_source}). The plots use the course axes.\n"
+                + (f"- “Relative to the foot” subtracts how far the {heel} heel marker moved since foot strike, then starts each path at zero." if heel else ""))
         with st.form("a4_decision"):
             event_reason = st.text_area("How were foot strike and toe off identified? Did you adjust any boundary, and why?", placeholder="Refer to the thresholds, the force traces, and any limitations.")
-            cop_interpretation = st.text_area("What do the COPx, COPy, and path plots show? Why calculate COP?", placeholder="Describe direction and shape, the theory behind the calculation, and a representative purpose.")
-            submitted = st.form_submit_button("Save my Assignment 4 work")
+            cop_interpretation = st.text_area("What do the COPx, COPy, and path plots show? How did they compare with your prediction? Why calculate COP?", placeholder="Describe direction and shape in both views, the theory behind the calculation, and a representative purpose.")
+            submitted = st.form_submit_button(f"Save my Assignment 4 work for {plate}")
         if submitted:
             detected = {i: contacts[i] for i in chosen_idx}
-            work = {"force_plate": plate, "foot_strike_threshold_N": hs, "toe_off_threshold_N": to, "detected_contacts_s": [list(c) for c in contacts],
-                    "analysed_contacts": [{"contact": i + 1, "foot_strike_s": events[i][0], "toe_off_s": events[i][1], "adjusted": events[i] != detected[i]} for i in chosen_idx],
-                    "cop_equations": {"COPx": "-My/Fz", "COPy": "Mx/Fz", "units": "unconfirmed"}, "event_reasoning": event_reason, "cop_interpretation": cop_interpretation}
-            cop_table = pd.concat([cop.assign(contact=i + 1) for i, cop in cops.items()], ignore_index=True)
+            st.session_state.setdefault("a4_plates", {})[plate] = {
+                "work": {"foot": foot, "foot_strike_threshold_N": hs, "toe_off_threshold_N": to, "detected_contacts_s": [list(c) for c in contacts],
+                         "analysed_contacts": [{"contact": i + 1, "foot_strike_s": events[i][0], "toe_off_s": events[i][1], "adjusted": events[i] != detected[i]} for i in chosen_idx],
+                         "prediction": prediction, "cop_forward_travel_m": {"lab": round(plate_travel, 4), "relative_to_foot": None if not np.isfinite(foot_travel) else round(foot_travel, 4)},
+                         "event_reasoning": event_reason, "cop_interpretation": cop_interpretation},
+                "cop": pd.concat([cop.assign(plate=plate, contact=i + 1) for i, cop in cops.items()], ignore_index=True),
+            }
+            saved = st.session_state["a4_plates"]
+            work = {"plates": {k: v["work"] for k, v in saved.items()},
+                    "cop_equations": {"lab_X": "centre_x + (-My + h*Fx)/Fz", "lab_Y": "centre_y + (Mx + h*Fy)/Fz", "units": "m", "geometry": geometry},
+                    "course_axes": {"COPx": f"forward (lab {lab_axis_name(fwd)})", "COPy": f"right (lab {lab_axis_name(right)})", "source": axes_source}}
+            cop_table = pd.concat([v["cop"] for v in saved.values()], ignore_index=True)
             save_bundle("04", make_bundle("04", forces=df, work=work, note="Assignment 5 continues with marker motion and local coordinate systems.", force_units=intake["force_units"],
                                           processing=intake["processing"], extra_files={"cop_contacts.csv": csv_bytes(cop_table)}, **bundle_args))
-            st.success("Your contact events, thresholds, COP data, and explanations are saved in the next handoff ZIP.")
+        saved = st.session_state.get("a4_plates", {})
+        if saved:
+            listed = " and ".join(f"{k} ({v['work']['foot'] or 'foot unknown'}, {len(v['work']['analysed_contacts'])} contacts)" for k, v in sorted(saved.items()))
+            missing = [k for k in ("FP1", "FP2") if k not in saved]
+            st.success(f"Saved in the handoff ZIP: {listed}." + (f" Switch to {missing[0]} and save it too, so both feet are covered." if missing else ""))
         offer_download("04")
 
     else:

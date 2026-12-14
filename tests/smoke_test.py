@@ -62,7 +62,17 @@ def continue_and_save(at, mid, label):
     if not check(f"{label}: Continue enabled", f"{mid}_continue_analysis" in keys, "; ".join(problems(at))):
         return None
     at.button(key=f"{mid}_continue_analysis").click().run()
+    if mid == "04":
+        predict(at, label)
     return save(at, mid, label)
+
+
+def predict(at, label, plate="FP1"):
+    """Assignment 4 hides the COP until the student commits to a prediction."""
+    check(f"{label}: COP hidden before prediction", not any("Save my Assignment" in str(b.label) for b in at.button))
+    at.radio(key=f"a4_guess_{plate}").set_value("Forward, from heel toward toe")
+    at.text_input(key=f"a4_because_{plate}").input("heel strikes first")
+    next(b for b in at.button if "Lock in my prediction" in str(b.label)).click().run()
 
 
 def save(at, mid, label):
@@ -99,7 +109,11 @@ for module in MODULES:
     data = continue_and_save(at, mid, f"demo A{mid}")
     if mid == "04" and data:
         work = json.loads(zipfile.ZipFile(io.BytesIO(data)).read("student_work.json"))
-        check("demo A04: contacts detected", len(work["detected_contacts_s"]) >= 3, str(work["detected_contacts_s"]))
+        fp1 = work["plates"]["FP1"]
+        check("demo A04: contacts detected", len(fp1["detected_contacts_s"]) >= 3, str(fp1["detected_contacts_s"]))
+        check("demo A04: plate 1 is the left foot", fp1["foot"] == "left", str(fp1["foot"]))
+        check("demo A04: prediction saved", fp1["prediction"]["prediction"].startswith("Forward"))
+        check("demo A04: COP moves heel to toe over ground (0.15-0.35 m)", 0.15 < fp1["cop_forward_travel_m"]["lab"] < 0.35, str(fp1["cop_forward_travel_m"]))
 
 # 2. Course C3D chain through real uploads --------------------------------------------------------
 if COURSE_C3D.exists():
@@ -122,10 +136,29 @@ if COURSE_C3D.exists():
             zf = zipfile.ZipFile(io.BytesIO(bundle))
             work = json.loads(zf.read("student_work.json"))
             cop = np.genfromtxt(io.BytesIO(zf.read("cop_contacts.csv")), delimiter=",", names=True)
-            check("course A04: contacts detected on FP1", len(work["detected_contacts_s"]) >= 1, str(work["detected_contacts_s"]))
-            check("course A04: COP values finite where loaded", np.isfinite(cop["COPx"]).sum() > 100)
-            print(f"  info: p6_trial8 FP1 contacts {[(round(a, 2), round(b, 2)) for a, b in work['detected_contacts_s']]}")
-            print(f"  info: COPx range {np.nanmin(cop['COPx']):.4g} to {np.nanmax(cop['COPx']):.4g}, COPy range {np.nanmin(cop['COPy']):.4g} to {np.nanmax(cop['COPy']):.4g} (units unconfirmed)")
+            fp1 = work["plates"]["FP1"]
+            travel = fp1["cop_forward_travel_m"]
+            check("course A04: contacts detected on FP1", len(fp1["detected_contacts_s"]) >= 1, str(fp1["detected_contacts_s"]))
+            check("course A04: COP values finite where loaded", np.isfinite(cop["COPx_m"]).sum() > 100)
+            check("course A04: foot identified on FP1", fp1["foot"] in ("left", "right"), str(fp1["foot"]))
+            check("course A04: treadmill carries the lab COP backward", travel["lab"] < -0.2, str(travel))
+            check("course A04: COP moves heel to toe relative to the foot (0.1-0.4 m)", 0.1 < travel["relative_to_foot"] < 0.4, str(travel))
+            check("course A04: course axes are forward=-Y, right=-X", work["course_axes"]["COPx"].endswith("−Y)") and work["course_axes"]["COPy"].endswith("−X)"), str(work["course_axes"]))
+            import ezc3d, tempfile
+            with tempfile.NamedTemporaryFile(suffix=".c3d") as tmp:
+                tmp.write(zf.read("trial_source.c3d")); tmp.flush()
+                c3d = ezc3d.c3d(tmp.name)
+            labels = [x.strip() for x in c3d["parameters"]["POINT"]["LABELS"]["value"]]
+            pts, rate = c3d["data"]["points"][:2] / 1000, c3d["header"]["points"]["frame_rate"]
+            side = "L" if fp1["foot"] == "left" else "R"
+            midfoot = (pts[:, labels.index(side + "CAL")] + pts[:, labels.index(side + "5TH")]) / 2
+            mt = np.arange(midfoot.shape[1]) / rate
+            ok = np.isfinite(cop["COPx_lab_m"])
+            gap = np.hypot(cop["COPx_lab_m"][ok] - np.interp(cop["time_s"][ok], mt, midfoot[0]), cop["COPy_lab_m"][ok] - np.interp(cop["time_s"][ok], mt, midfoot[1]))
+            check("course A04: COP lies under the foot (median < 0.12 m from midfoot)", np.median(gap) < 0.12, f"{np.median(gap):.3f} m")
+            print(f"  info: median COP-to-midfoot distance {np.median(gap):.3f} m")
+            print(f"  info: p6_trial8 FP1 = {fp1['foot']} foot, contacts {[(round(a, 2), round(b, 2)) for a, b in fp1['detected_contacts_s'][:5]]}...")
+            print(f"  info: COP forward travel {travel}; COPy (right) range {np.nanmin(cop['COPy_foot_m']):.3f} to {np.nanmax(cop['COPy_foot_m']):.3f} m relative to foot")
         if mid == "05" and bundle:
             check("course A05: A4 processing carried forward", json.loads(zipfile.ZipFile(io.BytesIO(bundle)).read("bundle_manifest.json"))["processing"])
 else:
