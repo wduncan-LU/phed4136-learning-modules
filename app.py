@@ -65,34 +65,87 @@ def sample_rate(frame: pd.DataFrame) -> float:
 # ---------------------------------------------------------------- synthetic demo trial
 
 DEMO_CAL = np.diag([500.0, 500.0, 1000.0, 600000.0, 300000.0, 300000.0])  # N/V and N·mm/V, like the course plates
-DEMO_PLATE_CENTRES = ((0.0, 0.25), (0.0, -0.25))  # metres; plate 1 under the left foot
+DEMO_PLATE_CENTRES = ((0.0, 0.1), (0.0, -0.1))  # metres; plate 1 under the left foot, split-belt style
+DEMO_PLATE_HALF = (0.9, 0.09)  # half length (X) and half width (Y), metres
+DEMO_STRIDE, DEMO_STANCE, DEMO_BELT = 1.05, 0.62, 1.2  # s, s, m/s
+DEMO_OFFSETS = {"L": 0.18, "R": 0.70}  # time of the first foot strike of each foot
+COURSE_MARKERS = ["SACR", "LGTR", "RGTR", "LTH1", "LTH2", "LTH3", "LSH1", "LSH2", "LSH3", "LCAL", "L5TH", "LLML", "RTH1", "RTH2", "RTH3",
+                  "RSH1", "RSH2", "RSH3", "RCAL", "R5TH", "RLML", "LASI", "RASI", "LLEP", "LMEP", "LMML", "RLEP", "RMEP", "RMML"]
 
 
-@st.cache_data(show_spinner=False)
+def demo_stance(t: np.ndarray, side: str) -> tuple[np.ndarray, np.ndarray]:
+    """Stance progress s (0 at foot strike, 1 at toe off; >1 in swing) and the swing fraction (0–1)."""
+    phase = (t - DEMO_OFFSETS[side]) % DEMO_STRIDE
+    return phase / DEMO_STANCE, np.clip((phase - DEMO_STANCE) / (DEMO_STRIDE - DEMO_STANCE), 0, 1)
+
+
+def demo_markers(t: np.ndarray) -> dict[str, np.ndarray]:
+    """Course marker set (metres, lab: walking +X, left +Y, up +Z) for a walker on a treadmill.
+
+    The stance foot rides the belt backward; the swing foot comes forward; the knee is placed by
+    two-link geometry. Synthetic: shaped to look like walking, not measured.
+    """
+    n, reach = t.size, DEMO_BELT * DEMO_STANCE / 2
+    bob = 0.015 * np.cos(4 * np.pi * t / DEMO_STRIDE)
+    out = {"SACR": np.column_stack([np.full(n, -0.13), np.zeros(n), 1.00 + bob])}
+    for side, sign in (("L", 1.0), ("R", -1.0)):
+        s, swing = demo_stance(t, side)
+        stance = s <= 1
+        ax = np.where(stance, reach - 2 * reach * np.clip(s, 0, 1), -reach + 2 * reach * (1 - np.cos(np.pi * swing)) / 2)
+        az = 0.08 + np.where(stance, 0.0, 0.10 * np.sin(np.pi * swing))
+        ankle = np.column_stack([ax, np.full(n, sign * 0.09), az])
+        hip = np.column_stack([np.zeros(n), np.full(n, sign * 0.09), 0.90 + bob])
+        d = ankle - hip
+        dist = np.minimum(np.linalg.norm(d, axis=1), 0.895)
+        along = d / np.linalg.norm(d, axis=1, keepdims=True)
+        bend = np.cross(along, np.array([0.0, 1.0, 0.0]))  # forward, perpendicular to the leg in the sagittal plane
+        knee = hip + along * (dist / 2)[:, None] + bend * np.sqrt(np.maximum(0.45 ** 2 - (dist / 2) ** 2, 0))[:, None]
+        lat = np.array([0.0, sign, 0.0])
+        out[f"{side}ASI"] = np.column_stack([np.full(n, 0.07), np.full(n, sign * 0.12), 1.00 + bob])
+        out[f"{side}GTR"] = hip + lat * 0.08 + [0, 0, -0.02]
+        out[f"{side}LEP"], out[f"{side}MEP"] = knee + lat * 0.05, knee - lat * 0.05
+        out[f"{side}LML"], out[f"{side}MML"] = ankle + lat * 0.035, ankle - lat * 0.035
+        out[f"{side}CAL"] = ankle + [-0.06, 0, -0.04]
+        out[f"{side}5TH"] = ankle + lat * 0.04 + [0.15, 0, -0.06]
+        for seg, top, bottom in (("TH", hip, knee), ("SH", knee, ankle)):
+            axis = (top - bottom) / np.linalg.norm(top - bottom, axis=1, keepdims=True)
+            front = np.cross(np.array([0.0, 1.0, 0.0]), axis)
+            middle = (top + bottom) / 2 + lat * 0.06
+            # SH2 is the front marker on the left shank, SH3 on the right, so the course's shank recipe points Y forward on both sides
+            first, second = (front, -front) if side == "L" else (-front, front)
+            out[f"{side}{seg}1"] = middle + axis * 0.06
+            out[f"{side}{seg}2"] = middle - axis * 0.03 + first * 0.03
+            out[f"{side}{seg}3"] = middle - axis * 0.03 + second * 0.03
+    return out
+
+
 def demo_c3d() -> bytes:
     """Deterministic synthetic trial shaped like the course files; not measured biomechanics data.
 
     Like the course files, the force-plate channels are raw volts and the C3D carries each plate's
-    calibration matrix and corners. Plate axes: x = lab +X, y = lab −Y, z = down. Plate 1 carries the
-    left foot and plate 2 the right; the walker moves along +X over ground, so each heel marker stays put
-    while its foot is on the plate. The walker is off plate 1 during 6.48–7.53 s so the course baseline
-    windows (6.6–6.9 s and 14.0–14.25 s) are quiet.
+    calibration matrix and corners, and the walker is on a treadmill with one belt (plate) per foot.
+    Plate axes: x = lab +X, y = lab −Y, z = down. Plate 1 carries the left foot and plate 2 the right.
+    The COP rolls heel to toe under the foot while the belt carries the foot backward. The walker is
+    off plate 1 during 6.48–7.53 s so the course baseline windows (6.6–6.9 s and 14.0–14.25 s) are quiet.
     """
     rng = np.random.default_rng(4136)
     fs, duration = 1200, 16.0
     t = np.arange(0, duration, 1 / fs)
     to_plate = np.diag([1.0, -1.0, -1.0])  # lab -> plate axes (its own inverse)
+    feet = demo_markers(t)
     analogs, labels = [], []
-    for k, (plate, offset) in enumerate((("1", 0.18), ("2", 0.70))):
-        s = ((t - offset) % 1.05) / 0.62
+    for plate, side in (("1", "L"), ("2", "R")):
+        s, _ = demo_stance(t, side)
         on = s <= 1
         pulse = np.where(on, np.sin(np.pi * np.clip(s, 0, 1)) ** 1.5, 0.0)
         if plate == "1":
             pulse[(t >= 6.48) & (t < 7.53)] = 0
         on = pulse > 0
         grf = np.array([-80 * np.sin(2 * np.pi * s) * on * pulse ** 0.3, (25 if plate == "2" else -25) * np.sin(np.pi * s) * on, 720 * pulse])
-        cop_dx = -0.12 + 0.27 * np.clip(s, 0, 1)
-        cop_dy = 0.02 * np.sin(np.pi * np.clip(s, 0, 1)) * (1 if plate == "1" else -1)
+        cx, cy = DEMO_PLATE_CENTRES[int(plate) - 1]
+        heel = feet[f"{side}CAL"]
+        cop_dx = heel[:, 0] + 0.02 + 0.18 * np.clip(s, 0, 1) - cx  # heel to toe along the foot, which rides the belt
+        cop_dy = heel[:, 1] + 0.02 * np.sin(np.pi * np.clip(s, 0, 1)) * (1 if plate == "1" else -1) - cy
         moments = np.array([cop_dy * grf[2], -cop_dx * grf[2], 3 * np.sin(2 * np.pi * s) * on])  # N·m about the plate centre, lab axes
         wrench = np.vstack([to_plate @ grf, to_plate @ moments * 1000])  # reaction in plate axes; moments in N·mm
         volts = np.linalg.solve(DEMO_CAL, wrench)
@@ -107,28 +160,19 @@ def demo_c3d() -> bytes:
 
     point_rate, ratio = 120, fs // 120
     pt = t[::ratio]
-    markers = {"LASI": (0, 120, 950), "RASI": (0, -120, 950), "SACR": (-150, 0, 960), "LHEE": (-60, 90, 60), "RHEE": (-60, -90, 60)}
-    points = np.ones((4, len(markers), pt.size))
-    for j, (name, (x0, y0, z0)) in enumerate(markers.items()):
-        phase = 2 * np.pi * pt / 1.05 + j
-        points[0, j] = 1200 * pt + x0
-        points[1, j] = y0 + 15 * np.sin(phase / 2)
-        points[2, j] = z0 + (20 if z0 > 500 else 60) * np.sin(phase)
-        if name.endswith("HEE"):  # planted during its plate's stance, swings forward between stances
-            offset = 0.18 if name[0] == "L" else 0.70
-            cycle = np.floor((pt - offset) / 1.05)
-            s = ((pt - offset) % 1.05) / 0.62
-            swing = np.clip((s - 1) * 0.62 / 0.43, 0, 1)
-            points[0, j] = 1200 * 1.05 * (cycle + swing) + x0
-            points[2, j] = z0 + 90 * np.sin(np.pi * swing)
+    walker = demo_markers(pt)
+    points = np.ones((4, len(COURSE_MARKERS), pt.size))
+    for j, name in enumerate(COURSE_MARKERS):
+        points[:3, j] = (walker[name] * 1000 + rng.normal(0, 0.5, walker[name].shape)).T
     corners = np.zeros((3, 4, 2))
+    hx, hy = DEMO_PLATE_HALF
     for k, (cx, cy) in enumerate(DEMO_PLATE_CENTRES):
-        for i, (px, py) in enumerate(((0.9, 0.25), (-0.9, 0.25), (-0.9, -0.25), (0.9, -0.25))):  # plate quadrants +x+y, -x+y, -x-y, +x-y
+        for i, (px, py) in enumerate(((hx, hy), (-hx, hy), (-hx, -hy), (hx, -hy))):  # plate quadrants +x+y, -x+y, -x-y, +x-y
             corners[:, i, k] = [(cx + px) * 1000, (cy - py) * 1000, 0.0]
     c3d = ezc3d.c3d()
     c3d["parameters"]["POINT"]["UNITS"]["value"] = ["mm"]
     c3d["parameters"]["POINT"]["RATE"]["value"] = [point_rate]
-    c3d["parameters"]["POINT"]["LABELS"]["value"] = list(markers)
+    c3d["parameters"]["POINT"]["LABELS"]["value"] = COURSE_MARKERS
     c3d["data"]["points"] = points
     c3d["parameters"]["ANALOG"]["RATE"]["value"] = [fs]
     c3d["parameters"]["ANALOG"]["LABELS"]["value"] = labels
@@ -460,6 +504,186 @@ def compute_cop(frame: pd.DataFrame, plate: str, start: float, end: float, min_f
     return out
 
 
+# ---------------------------------------------------------------- segment frames (Assignment 5)
+
+# The course's segment frames (gait-analysis-app run_segment_kinematics, Kinetics Toolkit create_transform_series):
+# an origin, one axis taken exactly, and a second vector that only sets a plane. Each vector runs from the mean of the
+# first marker list to the mean of the second. Every frame ends up X to the right, Y forward, Z up.
+SEGMENTS = [
+    {"key": "Pelvis", "name": "Pelvis", "origin": ["SACR"], "exact": ("y", ["SACR"], ["LASI", "RASI"]), "plane": ("xy", ["SACR"], ["RASI"])},
+    {"key": "ThighL", "name": "Left thigh", "origin": ["LGTR", "LASI"], "exact": ("z", ["LLEP", "LMEP"], ["LGTR", "LASI"]), "plane": ("xz", ["LLEP"], ["LMEP"])},
+    {"key": "ThighR", "name": "Right thigh", "origin": ["RGTR", "RASI"], "exact": ("z", ["RLEP", "RMEP"], ["RGTR", "RASI"]), "plane": ("xz", ["RMEP"], ["RLEP"])},
+    {"key": "ShankL", "name": "Left shank", "origin": ["LLEP", "LMEP"], "exact": ("z", ["LMML", "LLML"], ["LLEP", "LMEP"]), "plane": ("yz", ["LSH3"], ["LSH2"])},
+    {"key": "ShankR", "name": "Right shank", "origin": ["RLEP", "RMEP"], "exact": ("z", ["RMML", "RLML"], ["RLEP", "RMEP"]), "plane": ("yz", ["RSH2"], ["RSH3"])},
+    {"key": "FootL", "name": "Left foot", "origin": ["LMML", "LLML"], "exact": ("y", ["LMML", "LLML"], ["L5TH"]), "plane": ("xy", ["LMML", "LLML"], ["LMML"])},
+    {"key": "FootR", "name": "Right foot", "origin": ["RMML", "RLML"], "exact": ("y", ["RMML", "RLML"], ["R5TH"]), "plane": ("xy", ["RMML", "RLML"], ["RLML"])},
+]
+STICKS = [("LASI", "RASI"), ("LASI", "SACR"), ("RASI", "SACR"),
+          ("LGTR", "LLEP"), ("LLEP", "LLML"), ("LLML", "LCAL"), ("LCAL", "L5TH"), ("L5TH", "LLML"), ("LMEP", "LMML"), ("LLEP", "LMEP"), ("LMML", "LLML"),
+          ("RGTR", "RLEP"), ("RLEP", "RLML"), ("RLML", "RCAL"), ("RCAL", "R5TH"), ("R5TH", "RLML"), ("RMEP", "RMML"), ("RLEP", "RMEP"), ("RMML", "RLML"),
+          ("LASI", "LGTR"), ("RASI", "RGTR")]
+AXIS_COLOURS = {"x": "#d62728", "y": "#2ca02c", "z": "#1f5fbf"}
+MARKER_CUTOFF_HZ = 6.0
+THIGH_X_CHOICES = ["To the walker's right", "To the walker's left", "Forward", "Up"]
+
+
+def recipe_text(seg: dict) -> str:
+    join = lambda names: names[0] if len(names) == 1 else "mid " + "/".join(names)
+    axis, a, b = seg["exact"]
+    plane, c, d = seg["plane"]
+    other = plane.replace(axis, "")
+    third = ({"x", "y", "z"} - {axis, other}).pop()
+    rule = {"x": "Y × Z", "y": "Z × X", "z": "X × Y"}[third]
+    return (f"origin {join(seg['origin'])} · {axis.upper()} from {join(a)} to {join(b)} · "
+            f"{other.upper()} toward {join(d)} from {join(c)}, made square to {axis.upper()} · {third.upper()} = {rule}")
+
+
+def smooth_markers(markers: pd.DataFrame, names: list[str], rate: float, length_per_m: float, cutoff: float = MARKER_CUTOFF_HZ) -> dict[str, np.ndarray]:
+    """Marker paths in metres, gaps filled by straight lines, low-passed like the course (Butterworth, 6 Hz, zero lag)."""
+    sos = butter(2, min(cutoff, 0.45 * rate), btype="lowpass", fs=rate, output="sos")
+    out = {}
+    for name in names:
+        xyz = marker_xyz(markers, name)
+        if xyz is None or np.isnan(xyz).all() or (xyz == 0).all():
+            continue
+        xyz = pd.DataFrame(np.where(xyz == 0, np.nan, xyz)).interpolate(limit_direction="both").to_numpy() / length_per_m
+        out[name] = sosfiltfilt(sos, xyz, axis=0) if len(xyz) > 15 else xyz
+    return out
+
+
+def segment_frames(pts: dict[str, np.ndarray]) -> tuple[dict[str, dict], list[str]]:
+    """Each segment's origin (n, 3) and axes {x, y, z} (n, 3) from the course recipes. Also the segments that lack markers."""
+    unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True)
+    mean = lambda names: np.mean([pts[n] for n in names], axis=0)
+    frames, missing = {}, []
+    for seg in SEGMENTS:
+        needed = set(seg["origin"] + seg["exact"][1] + seg["exact"][2] + seg["plane"][1] + seg["plane"][2])
+        if not needed <= set(pts):
+            missing.append(seg["name"])
+            continue
+        axis, a, b = seg["exact"]
+        plane, c, d = seg["plane"]
+        other = plane.replace(axis, "")
+        e = unit(mean(b) - mean(a))
+        v = mean(d) - mean(c)
+        axes = {axis: e, other: unit(v - (v * e).sum(axis=1, keepdims=True) * e)}
+        third = ({"x", "y", "z"} - set(axes)).pop()
+        first, second = {"x": ("y", "z"), "y": ("z", "x"), "z": ("x", "y")}[third]
+        axes[third] = np.cross(axes[first], axes[second])
+        frames[seg["key"]] = {"origin": mean(seg["origin"]), **axes}
+    return frames, missing
+
+
+def direction_name(vec: np.ndarray, fwd: np.ndarray, right: np.ndarray) -> tuple[str, float]:
+    """The body direction a lab vector points along most, and how closely (cosine)."""
+    v = vec / np.linalg.norm(vec)
+    f3, r3 = np.array([*fwd, 0.0]), np.array([*right, 0.0])
+    options = {"forward": f3, "backward": -f3, "to the walker's right": r3, "to the walker's left": -r3, "up": np.array([0, 0, 1.0]), "down": np.array([0, 0, -1.0])}
+    best = max(options, key=lambda k: v @ options[k])
+    return best, float(v @ options[best])
+
+
+def grf_at(df: pd.DataFrame, plate: str, geometry: dict, times: np.ndarray, min_fz: float) -> tuple[np.ndarray, np.ndarray]:
+    """COP on the walking surface (lab, m) and GRF on the body (lab, N) at the given times; NaN while unloaded."""
+    cop = compute_cop(df, plate, float(times[0]) - 0.01, float(times[-1]) + 0.01, min_fz, geometry=geometry)
+    ft = df.time_s.to_numpy(dtype=float)
+    idx = np.clip(np.searchsorted(ft, times), 0, len(ft) - 1)
+    p = plate[-1]
+    force = df[[f"F{p}X", f"F{p}Y", f"F{p}Z"]].to_numpy(dtype=float)[idx]
+    ct = cop.time_s.to_numpy()
+    cidx = np.clip(np.searchsorted(ct, times), 0, max(len(ct) - 1, 0))
+    xy = cop[["COPx_lab_m", "COPy_lab_m"]].to_numpy()[cidx] if len(ct) else np.full((len(times), 2), np.nan)
+    loaded = np.isfinite(xy[:, 0]) & (force[:, 2] > min_fz)
+    cop3 = np.column_stack([xy, np.zeros(len(times))])
+    cop3[~loaded] = np.nan
+    force[~loaded] = np.nan
+    return cop3, force
+
+
+GRF_M_PER_N = 0.0008  # arrow length: 0.8 m per 1000 N
+
+
+def motion_traces(pts: dict[str, np.ndarray], i: int, frames: dict | None, grfs: list | None, axis_len: float = 0.12) -> list[go.Scatter3d]:
+    names = list(pts)
+    xyz = np.array([pts[n][i] for n in names])
+    traces = [go.Scatter3d(x=xyz[:, 0], y=xyz[:, 1], z=xyz[:, 2], mode="markers", text=names, hoverinfo="text", marker={"size": 3, "color": "#3b3f45"}, name="Markers")]
+    sx, sy, sz = [], [], []
+    for a, b in STICKS:
+        if a in pts and b in pts:
+            for coord, arr in zip((sx, sy, sz), range(3)):
+                coord.extend([pts[a][i][arr], pts[b][i][arr], None])
+    traces.append(go.Scatter3d(x=sx, y=sy, z=sz, mode="lines", line={"color": "#9aa0a6", "width": 4}, hoverinfo="skip", name="Segments"))
+    for axis in "xyz":
+        ax_, ay_, az_ = [], [], []
+        for seg in (frames or {}).values():
+            o, v = seg["origin"][i], seg[axis][i] * axis_len
+            ax_ += [o[0], o[0] + v[0], None]
+            ay_ += [o[1], o[1] + v[1], None]
+            az_ += [o[2], o[2] + v[2], None]
+        traces.append(go.Scatter3d(x=ax_ or [None], y=ay_ or [None], z=az_ or [None], mode="lines", line={"color": AXIS_COLOURS[axis], "width": 7},
+                                   hoverinfo="skip", name=f"{axis.upper()} axes"))
+    gx, gy, gz, cx, cy, cz = [], [], [], [], [], []
+    for cop, force in grfs or []:
+        if np.isfinite(cop[i, 0]):
+            tip = cop[i] + force[i] * GRF_M_PER_N
+            gx += [cop[i, 0], tip[0], None]
+            gy += [cop[i, 1], tip[1], None]
+            gz += [cop[i, 2], tip[2], None]
+            cx.append(cop[i, 0]); cy.append(cop[i, 1]); cz.append(cop[i, 2])
+    traces.append(go.Scatter3d(x=gx or [None], y=gy or [None], z=gz or [None], mode="lines", line={"color": "#e6a700", "width": 9}, hoverinfo="skip", name="GRF"))
+    traces.append(go.Scatter3d(x=cx or [None], y=cy or [None], z=cz or [None], mode="markers", marker={"size": 5, "color": "#d62728"}, hoverinfo="skip", name="COP"))
+    return traces
+
+
+def scene_layout(pts: dict[str, np.ndarray], idx: np.ndarray, view: str, fwd: np.ndarray, right: np.ndarray) -> dict:
+    allp = np.concatenate([pts[n][idx] for n in pts])
+    lo, hi = np.nanmin(allp, axis=0), np.nanmax(allp, axis=0)
+    centre, half = (lo + hi) / 2, max(np.max(hi - lo) / 2, 0.6) + 0.1
+    lo, hi = centre - half, centre + half
+    lo[2] = min(lo[2], -0.05)
+    f3, r3 = np.array([*fwd, 0.0]), np.array([*right, 0.0])
+    eye = {"Side (from the right)": r3 * 2.0 + [0, 0, 0.2], "Front": f3 * 2.0 + [0, 0, 0.2], "Top": np.array([0, 0, 2.2]) - f3 * 0.01,
+           "Isometric": (r3 + f3) * 1.3 + [0, 0, 0.9]}[view]
+    return {"xaxis": {"range": [lo[0], hi[0]], "title": "lab X (m)"}, "yaxis": {"range": [lo[1], hi[1]], "title": "lab Y (m)"},
+            "zaxis": {"range": [lo[2], lo[2] + 2 * half], "title": "lab Z (m)"}, "aspectmode": "cube",
+            "camera": {"eye": dict(zip("xyz", map(float, eye))), "up": {"x": 0, "y": 0, "z": 1}}}
+
+
+def motion_figure(pts: dict[str, np.ndarray], times: np.ndarray, idx: np.ndarray, frames: dict | None, grfs: list | None, view: str,
+                  fwd: np.ndarray, right: np.ndarray, title: str) -> go.Figure:
+    """An animated 3D view of the markers (and frames and GRF when given), playable and scrubbable."""
+    fig = go.Figure(data=motion_traces(pts, int(idx[0]), frames, grfs),
+                    frames=[go.Frame(data=motion_traces(pts, int(i), frames, grfs), name=f"{times[i]:.3f}") for i in idx])
+    steps = [{"method": "animate", "label": f"{times[i]:.2f}", "args": [[f"{times[i]:.3f}"], {"mode": "immediate", "frame": {"duration": 0, "redraw": True}, "transition": {"duration": 0}}]} for i in idx]
+    fig.update_layout(
+        title=title, height=640, margin={"l": 0, "r": 0, "t": 40, "b": 0}, paper_bgcolor="white", scene=scene_layout(pts, idx, view, fwd, right),
+        legend={"orientation": "h", "y": -0.02},
+        updatemenus=[{"type": "buttons", "showactive": False, "x": 0.02, "y": 1.0, "xanchor": "left", "direction": "left", "buttons": [
+            {"label": "▶ Play", "method": "animate", "args": [None, {"frame": {"duration": 40, "redraw": True}, "fromcurrent": True, "transition": {"duration": 0}}]},
+            {"label": "❚❚ Pause", "method": "animate", "args": [[None], {"mode": "immediate", "frame": {"duration": 0, "redraw": False}}]}]}],
+        sliders=[{"steps": steps, "currentvalue": {"prefix": "time (s): "}, "x": 0.02, "len": 0.96, "pad": {"t": 10}}])
+    return fig
+
+
+def snapshot_figure(pts, i, frames, grfs, view, fwd, right, title) -> go.Figure:
+    fig = go.Figure(data=motion_traces(pts, i, frames, grfs))
+    fig.update_layout(title=title, height=440, margin={"l": 0, "r": 0, "t": 36, "b": 0}, paper_bgcolor="white", showlegend=False,
+                      scene=scene_layout(pts, np.array([i]), view, fwd, right))
+    return fig
+
+
+def angle_between(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.degrees(np.arccos(np.clip(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)), -1, 1))))
+
+
+def grf_offset_cm(cop: np.ndarray, force: np.ndarray, joint: np.ndarray, fwd: np.ndarray) -> float:
+    """How far in front (+) or behind (−) the joint centre the GRF line passes, at the joint's height (cm)."""
+    if not np.isfinite(cop[0]) or force[2] <= 0:
+        return float("nan")
+    point = cop + force * (joint[2] - cop[2]) / force[2]
+    return float((point - joint)[:2] @ fwd * 100)
+
+
 # ---------------------------------------------------------------- bundles
 
 def csv_bytes(frame: pd.DataFrame) -> bytes:
@@ -709,7 +933,8 @@ def handoff_intake(module_id: str) -> dict | None:
     else:
         lineage, processing, force_units = [f"{n:02d}" for n in range(1, int(module_id))], None, "unknown (no manifest)"
     return {"markers": markers, "analog": analog_frame, "forces": force_frame, "c3d": c3d_raw, "meta": meta, "source_kind": "synthetic_demo" if use_demo else "student_upload",
-            "lineage": lineage, "lineage_confirmed": manifest is not None, "processing": processing, "force_units": force_units}
+            "lineage": lineage, "lineage_confirmed": manifest is not None, "processing": processing, "force_units": force_units,
+            "work": (manifest or {}).get("student_work")}
 
 
 # ---------------------------------------------------------------- page
@@ -730,7 +955,7 @@ with st.sidebar:
     chosen = st.radio("Choose an assignment", MODULES, format_func=lambda m: f"{m[0]}  ·  {m[1]}")
     st.divider()
     st.caption("Prototype scope")
-    st.markdown("**Walkthroughs:** 1–4  \n**Scaffolds with handoff:** 5–8")
+    st.markdown("**Walkthroughs:** 1–5  \n**Scaffolds with handoff:** 6–8")
     st.caption("Accepts the course C3D files. The built-in trial is synthetic.")
 
 intro(chosen)
@@ -1095,9 +1320,183 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
             st.success(f"Saved in the handoff ZIP: {listed}." + (f" Switch to {missing[0]} and save it too, so both feet are covered." if missing else ""))
         offer_download("04")
 
+    elif mid == "05":
+        st.markdown("### Watch the walker, then see the coordinate systems")
+        st.write("Joint angles (Assignment 6) and joint moments (Assignment 7) are both built on a frame fixed to each segment. "
+                 "Watch the marker model move, predict how one of those frames will point, then look at all seven and at the ground reaction force pushing on the feet.")
+        rate = meta["point_rate_hz"]
+        length_per_m = 1000.0 if str(meta["point_units"]).strip().lower() == "mm" else 1.0
+        needed = sorted({n for seg in SEGMENTS for part in (seg["origin"], seg["exact"][1], seg["exact"][2], seg["plane"][1], seg["plane"][2]) for n in part}
+                        | {n for pair in STICKS for n in pair})
+        pts = smooth_markers(markers, needed, rate, length_per_m)
+        frames, missing = segment_frames(pts)
+        if not frames:
+            st.error("This C3D doesn't have the course marker set (SACR, ASIS, GTR, epicondyles, malleoli, 5TH, shank clusters), so no segment frames can be built.")
+            st.stop()
+        if missing:
+            st.warning(f"Missing markers, so these frames are left out: {', '.join(missing)}.")
+        fwd, right, axes_source = course_axes(markers)
+        mt = markers.time_s.to_numpy(dtype=float)
+
+        # which foot and which gait cycle
+        prev = (intake.get("work") or {}).get("plates", {})
+        options = []
+        for plate in ("FP1", "FP2"):
+            if plate in prev and len(prev[plate].get("detected_contacts_s", [])) >= 2:
+                contacts, foot = [tuple(c) for c in prev[plate]["detected_contacts_s"]], prev[plate].get("foot")
+            else:
+                contacts = detect_contacts(df.time_s.to_numpy(dtype=float), df[f"F{plate[-1]}Z"].to_numpy(dtype=float), COURSE["hs_threshold_n"], COURSE["to_threshold_n"])
+                foot = plate_foot(markers, contacts)
+            if len(contacts) >= 2:
+                options.append((plate, foot, contacts))
+        if not options:
+            st.error("No foot strikes found on either plate, so a gait cycle can't be picked. Check that the forces were processed in Assignment 3.")
+            st.stop()
+        col1, col2, col3 = st.columns([1, 1.4, 1])
+        with col1:
+            pick = st.selectbox("Follow which foot", range(len(options)), format_func=lambda k: f"{(options[k][1] or 'unknown').capitalize()} foot ({options[k][0]})", key="a5_foot")
+        plate, foot, contacts = options[pick]
+        cycles = [(contacts[i][0], contacts[i + 1][0]) for i in range(len(contacts) - 1) if contacts[i + 1][0] - contacts[i][0] < 2.5]
+        if not cycles:
+            st.error("No complete gait cycle (one foot strike to the next) on this plate.")
+            st.stop()
+        with col2:
+            ci = st.selectbox("Gait cycle (foot strike to the next foot strike of the same foot)", range(len(cycles)),
+                              format_func=lambda k: f"Cycle {k + 1} · {cycles[k][0]:.2f}–{cycles[k][1]:.2f} s", key="a5_cycle")
+        with col3:
+            view = st.selectbox("Camera", ["Side (from the right)", "Isometric", "Front", "Top"], key="a5_view")
+        t0, t1 = cycles[ci]
+        idx_all = np.where((mt >= t0) & (mt <= t1))[0]
+        idx = idx_all[::max(1, int(round(rate / 40)))]
+
+        calibrated = (intake["processing"] or {}).get("conversion") == "calibration"
+        platforms = meta.get("force_platforms") or []
+        grfs = []
+        if calibrated and len(platforms) >= 2:
+            grfs = [grf_at(df, pl, platforms[k], mt[idx_all], COURSE["to_threshold_n"]) for k, pl in enumerate(("FP1", "FP2"))]
+        else:
+            st.info("The GRF arrow needs forces calibrated with the plate calibration in Assignment 3, so it is left out here.")
+        full = lambda arrays: [(np.full((len(mt), 3), np.nan), np.full((len(mt), 3), np.nan)) for _ in arrays]
+        grf_full = full(grfs)
+        for k, (cop, force) in enumerate(grfs):
+            grf_full[k][0][idx_all], grf_full[k][1][idx_all] = cop, force
+
+        prediction = st.session_state.get("a5_prediction")
+        if not prediction:
+            st.plotly_chart(motion_figure(pts, mt, idx, None, None, view, fwd, right, f"Markers only · {t0:.2f}–{t1:.2f} s · press Play or drag the slider"),
+                            width="stretch", key="a5_markers_only")
+            st.markdown("#### Before the frames appear: predict")
+            st.write("The course builds each thigh's frame like this:")
+            st.markdown(f"- **Left thigh:** {recipe_text(SEGMENTS[1])}\n- **Right thigh:** {recipe_text(SEGMENTS[2])}")
+            st.caption("LLEP/RLEP are the lateral knee (epicondyle) markers, LMEP/RMEP the medial ones. GTR is the greater trochanter.")
+            with st.form("a5_predict"):
+                c1, c2 = st.columns(2)
+                with c1:
+                    left_guess = st.radio("Which way will the **left** thigh's red X axis point?", THIGH_X_CHOICES, index=None, key="a5_guess_left")
+                with c2:
+                    right_guess = st.radio("Which way will the **right** thigh's red X axis point?", THIGH_X_CHOICES, index=None, key="a5_guess_right")
+                because = st.text_input("Because…", placeholder="Which marker does each X axis run toward, and where is that marker on the leg?", key="a5_because")
+                locked = st.form_submit_button("Lock in my prediction and show the frames", type="primary")
+            if locked:
+                if left_guess is None or right_guess is None:
+                    st.warning("Choose a direction for both thighs first.")
+                else:
+                    st.session_state["a5_prediction"] = {"left_thigh_x": left_guess, "right_thigh_x": right_guess, "because": because}
+                    st.rerun()
+            st.stop()
+
+        mid_i = int(idx_all[len(idx_all) // 2])
+        actual = {side: direction_name(np.nanmean(frames[f"Thigh{side[0].upper()}"]["x"][idx_all], axis=0), fwd, right)[0] for side in ("left", "right") if f"Thigh{side[0].upper()}" in frames}
+        st.plotly_chart(motion_figure(pts, mt, idx, frames, grf_full, view, fwd, right,
+                                      f"{(foot or 'unknown').capitalize()} foot cycle {ci + 1} · red X, green Y, blue Z · yellow GRF at the red COP"),
+                        width="stretch", key="a5_full")
+        st.caption("Drag to rotate, scroll to zoom, and press Play or drag the slider. The camera icon at the top right of the plot saves a picture for your report. "
+                   f"Markers are low-pass filtered at {MARKER_CUTOFF_HZ:g} Hz, as in the course scripts. GRF arrow: {GRF_M_PER_N * 1000:g} m per 1000 N.")
+        got = [f"left thigh X points **{actual.get('left', '?')}** (you said {prediction['left_thigh_x'].lower()})",
+               f"right thigh X points **{actual.get('right', '?')}** (you said {prediction['right_thigh_x'].lower()})"]
+        right_count = sum(prediction[f"{side}_thigh_x"].lower() == actual.get(side, "").lower() for side in ("left", "right"))
+        st.info(f"{right_count} of 2 right: {got[0]}; {got[1]}. The left thigh's X runs lateral to medial and the right thigh's runs medial to lateral, "
+                "so both end up pointing to the walker's right. Every frame in the course is built the same way: X to the right, Y forward, Z up. "
+                "Keep that in mind in Assignment 6, when the same rotation can mean abduction on one leg and adduction on the other.")
+        table = []
+        for seg in SEGMENTS:
+            if seg["key"] in frames:
+                f = frames[seg["key"]]
+                table.append({"Segment": seg["name"], "How it is built": recipe_text(seg),
+                              **{f"{a.upper()} points": "{} ({:.2f})".format(*direction_name(f[a][mid_i], fwd, right)) for a in "xyz"}})
+        st.markdown("#### The seven frames")
+        st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
+        st.caption(f"Directions at mid-cycle ({mt[mid_i]:.2f} s); the number is how closely the axis lines up with that direction (1 = exactly). "
+                   f"Forward and right come from the pelvis markers: forward is lab {lab_axis_name(fwd)}, right is lab {lab_axis_name(right)}.")
+
+        st.markdown("#### Pause at two moments")
+        st.write("Pick two moments in this cycle that tell you something, for example just after foot strike and in mid-swing. Look at the frames and the GRF at each.")
+        side_key = (foot or "left")[0].upper()
+        loaded_k = 0 if plate == "FP1" else 1
+        moments_out = []
+        cols = st.columns(2)
+        for k, (label, default) in enumerate((("A", 0.03), ("B", 0.75))):
+            with cols[k]:
+                tm = st.slider(f"Moment {label} (s)", float(mt[idx_all[0]]), float(mt[idx_all[-1]]), float(t0 + default * (t1 - t0)), 1 / rate, format="%.3f", key=f"a5_moment_{label}")
+                i = int(np.argmin(np.abs(mt - tm)))
+                st.plotly_chart(snapshot_figure(pts, i, frames, grf_full, view, fwd, right, f"Moment {label} · {mt[i]:.3f} s · {100 * (mt[i] - t0) / (t1 - t0):.0f}% of the cycle"),
+                                width="stretch", key=f"a5_snap_{label}")
+                row = {"moment": label, "time_s": round(float(mt[i]), 4), "cycle_percent": round(100 * (mt[i] - t0) / (t1 - t0), 1)}
+                for side, name in (("L", "left"), ("R", "right")):
+                    if f"Thigh{side}" in frames and f"Shank{side}" in frames and "Pelvis" in frames:
+                        row[f"{name}_hip_axes_angle_deg"] = round(angle_between(frames["Pelvis"]["z"][i], frames[f"Thigh{side}"]["z"][i]), 1)
+                        row[f"{name}_knee_axes_angle_deg"] = round(angle_between(frames[f"Thigh{side}"]["z"][i], frames[f"Shank{side}"]["z"][i]), 1)
+                if grfs:
+                    cop, force = grf_full[loaded_k][0][i], grf_full[loaded_k][1][i]
+                    loaded = bool(np.isfinite(cop[0]))
+                    row["followed_foot_loaded"] = loaded
+                    for joint, seg in (("ankle", f"Foot{side_key}"), ("knee", f"Shank{side_key}"), ("hip", f"Thigh{side_key}")):
+                        if seg in frames:
+                            off = grf_offset_cm(cop, force, frames[seg]["origin"][i], fwd) if loaded else float("nan")
+                            row[f"grf_vs_{joint}_cm"] = None if not np.isfinite(off) else round(off, 1)
+                moments_out.append(row)
+                lines = []
+                for name in ("left", "right"):
+                    if f"{name}_knee_axes_angle_deg" in row:
+                        lines.append(f"{name.capitalize()}: hip {row[f'{name}_hip_axes_angle_deg']:.0f}°, knee {row[f'{name}_knee_axes_angle_deg']:.0f}° between long (Z) axes")
+                if grfs:
+                    if row.get("followed_foot_loaded"):
+                        lines.append("GRF on the " + (foot or "followed") + " foot passes " + ", ".join(
+                            f"{abs(row[f'grf_vs_{j}_cm']):.0f} cm {'in front of' if row[f'grf_vs_{j}_cm'] > 0 else 'behind'} the {j}"
+                            for j in ("ankle", "knee", "hip") if row.get(f"grf_vs_{j}_cm") is not None))
+                    else:
+                        lines.append(f"The {foot or 'followed'} foot is off the ground: no GRF on it.")
+                st.markdown("\n".join(f"- {line}" for line in lines))
+        st.caption("The angle between two long axes is a first look only: it ignores direction and the other two axes. Assignment 6 splits joint motion into three angles with a rotation sequence. "
+                   "Where the GRF passes a joint is a first look at Assignment 7: a force passing in front of or behind a joint tends to turn it.")
+
+        with st.form("a5_decision"):
+            describe = st.text_area("Describe the pelvis, thigh and shank frames at Moment A and Moment B. What changed between them, and why?",
+                                    placeholder="Name the moments (gait events), then describe how the axes moved.")
+            sides = st.text_area("Both thighs' X axes point to the right. What does that mean when you compare a left and a right hip angle in Assignment 6?",
+                                 placeholder="Think about which way a positive rotation about each axis turns each leg.")
+            grf_text = st.text_area("Where does the GRF pass the knee and hip at each moment, and what would it tend to do to each joint?",
+                                    placeholder="Use the distances above and what you see in the viewer.")
+            submitted = st.form_submit_button("Save my Assignment 5 work", type="primary")
+        if submitted:
+            cols_out = {"time_s": mt[idx_all]}
+            for key, f in frames.items():
+                for part in ("origin", "x", "y", "z"):
+                    for j, ax in enumerate("XYZ"):
+                        cols_out[f"{key}_{'O' if part == 'origin' else part}{ax}"] = f[part][idx_all, j]
+            frame_csv = pd.DataFrame(cols_out)
+            work = {"foot": foot, "plate": plate, "cycle_s": [round(t0, 4), round(t1, 4)], "marker_filter": {"type": "Butterworth zero-lag (2nd order run twice)", "cutoff_hz": MARKER_CUTOFF_HZ},
+                    "segment_frames": {seg["key"]: recipe_text(seg) for seg in SEGMENTS if seg["key"] in frames}, "missing_segments": missing,
+                    "prediction": prediction, "thigh_x_actual": actual, "prediction_correct": int(right_count), "moments": moments_out,
+                    "grf_shown": bool(grfs), "course_axes": {"forward": f"lab {lab_axis_name(fwd)}", "right": f"lab {lab_axis_name(right)}", "source": axes_source},
+                    "frames_description": describe, "left_right_comparison": sides, "grf_interpretation": grf_text}
+            save_bundle("05", make_bundle("05", forces=df, work=work, note="Assignment 6 turns these segment frames into joint angles.", force_units=intake["force_units"],
+                                          processing=intake["processing"], extra_files={"segment_frames.csv": csv_bytes(frame_csv)}, **bundle_args))
+            st.success("Saved: your prediction, the two moments, your answers, and every frame's axes over this cycle (segment_frames.csv).")
+        offer_download("05")
+
     else:
         goals = {
-            "05": ("Start with a C3D file or marker bundle", "Students inspect animated markers, pause at a useful frame, and relate pelvis and limb coordinate axes to movement."),
             "06": ("Carry forward the coordinate frame work", "Students inspect all three angle components at ankle, knee, and hip and explain anatomical meaning and extraction sequence."),
             "07": ("Combine validated force and kinematics bundles", "Students compare two trials and trace motion and external forces into joint force and moment plots."),
             "08": ("Combine synchronized EMG and force data", "Students identify activation bursts and quiet periods, then relate timing to GRF contacts and gait phases. This stage needs the course EMG scripts and an EMG-bearing data file."),
@@ -1106,7 +1505,6 @@ elif mid in ("02", "03", "04", "05", "06", "07", "08"):
         st.write(goals[mid][1])
         st.info("This module is an early learning scaffold. Its calculations and course-specific conventions need the instructor's confirmation; your notes and validated input files can still be carried forward in a named ZIP.")
         prompt = {
-            "05": "At a frame you would pause on, what would you look for in the pelvis and limb coordinate systems?",
             "06": "Which angle components would you inspect first, and what coordinate-system or rotation-sequence details affect their anatomical meaning?",
             "07": "Which two trial characteristics would you compare, and what inputs from earlier assignments contribute to inverse dynamics?",
             "08": "Which EMG bursts and gait events would you want to compare? What processing or synchronization details would you need to confirm?",

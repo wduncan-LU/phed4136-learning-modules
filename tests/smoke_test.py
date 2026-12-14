@@ -64,7 +64,18 @@ def continue_and_save(at, mid, label):
     at.button(key=f"{mid}_continue_analysis").click().run()
     if mid == "04":
         predict(at, label)
+    if mid == "05":
+        predict_frames(at, label)
     return save(at, mid, label)
+
+
+def predict_frames(at, label):
+    """Assignment 5 hides the segment frames until the student predicts the thigh X axes."""
+    check(f"{label}: frames hidden before prediction", not any("Save my Assignment" in str(b.label) for b in at.button), "; ".join(problems(at)))
+    at.radio(key="a5_guess_left").set_value("To the walker's right")
+    at.radio(key="a5_guess_right").set_value("To the walker's left")
+    at.text_input(key="a5_because").input("medial marker")
+    next(b for b in at.button if "Lock in my prediction" in str(b.label)).click().run()
 
 
 def predict(at, label, plate="FP1"):
@@ -96,6 +107,22 @@ def bundle_files(data):
     return {role: zf.read(name) for role, name in INTAKE.items()}
 
 
+def check_a5(data, label):
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    work = json.loads(zf.read("student_work.json"))
+    check(f"{label}: all seven frames built", len(work["segment_frames"]) == 7 and not work["missing_segments"], str(work["missing_segments"]))
+    check(f"{label}: both thigh X axes point right", work["thigh_x_actual"] == {"left": "to the walker's right", "right": "to the walker's right"}, str(work["thigh_x_actual"]))
+    check(f"{label}: prediction scored (1 of 2)", work["prediction_correct"] == 1, str(work["prediction_correct"]))
+    check(f"{label}: GRF shown", work["grf_shown"])
+    a = work["moments"][0]
+    check(f"{label}: moment A has the followed foot loaded", a.get("followed_foot_loaded") is True, str(a))
+    check(f"{label}: knee angle plausible at moment A (0-40 deg)", 0 <= a["left_knee_axes_angle_deg"] <= 40 and 0 <= a["right_knee_axes_angle_deg"] <= 70, str(a))
+    frames = np.genfromtxt(io.BytesIO(zf.read("segment_frames.csv")), delimiter=",", names=True)
+    up = np.nanmean(frames["Pelvis_zZ"])
+    check(f"{label}: pelvis Z points up", up > 0.9, f"{up:.2f}")
+    return work
+
+
 # 1. Built-in synthetic files ------------------------------------------------------------------
 for module in MODULES:
     mid = module[0]
@@ -113,7 +140,10 @@ for module in MODULES:
         check("demo A04: contacts detected", len(fp1["detected_contacts_s"]) >= 3, str(fp1["detected_contacts_s"]))
         check("demo A04: plate 1 is the left foot", fp1["foot"] == "left", str(fp1["foot"]))
         check("demo A04: prediction saved", fp1["prediction"]["prediction"].startswith("Forward"))
-        check("demo A04: COP moves heel to toe over ground (0.15-0.35 m)", 0.15 < fp1["cop_forward_travel_m"]["lab"] < 0.35, str(fp1["cop_forward_travel_m"]))
+        check("demo A04: treadmill carries the COP backward in the lab", fp1["cop_forward_travel_m"]["lab"] < -0.2, str(fp1["cop_forward_travel_m"]))
+        check("demo A04: COP moves heel to toe relative to the foot (0.1-0.3 m)", 0.1 < fp1["cop_forward_travel_m"]["relative_to_foot"] < 0.3, str(fp1["cop_forward_travel_m"]))
+    if mid == "05" and data:
+        check_a5(data, "demo A05")
 
 # 2. Course C3D chain through real uploads --------------------------------------------------------
 if COURSE_C3D.exists():
@@ -129,6 +159,11 @@ if COURSE_C3D.exists():
         if bundle:
             manifest = json.loads(zipfile.ZipFile(io.BytesIO(bundle)).read("bundle_manifest.json"))
             check(f"course A{mid}: lineage carried from manifest", manifest["lineage"] == [f"{n:02d}" for n in range(1, int(mid) + 1)], str(manifest["lineage"]))
+        if mid == "05" and bundle:
+            work = check_a5(bundle, "course A05")
+            b = work["moments"][1]
+            check("course A05: followed foot in swing at moment B", b.get("followed_foot_loaded") is False, str(b))
+            print(f"  info: p6 moments {work['moments']}")
         if mid == "03" and bundle:
             zf = zipfile.ZipFile(io.BytesIO(bundle))
             check("course A03: raw forces kept raw", b"F1Z" in zf.read("raw_force_signals.csv")[:200])
